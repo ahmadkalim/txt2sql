@@ -1,0 +1,274 @@
+"""Deterministic, LOCAL reading of DuckDB query results.
+
+The Zero-Data firewall guarantees a cloud LLM only ever describes what a query
+WILL compute — it never sees the rows. The side effect was a chat answer that
+merely restated the question ("Comparing the sales decline of ...") and left the
+actual finding implicit in the table below it.
+
+Everything here is pure arithmetic over rows on this machine: no network, no
+model, no egress. It produces one short factual sentence for the result shapes
+that can be read safely (single value, two-way comparison, ranking, time series)
+and stays silent when the shape does not allow a confident statement — a wrong
+sentence is worse than no sentence.
+"""
+from __future__ import annotations
+
+import math
+import re
+from datetime import date, datetime
+from typing import Any
+
+# Identifier columns are never a measure (an average product_id means nothing).
+_ID_RE = re.compile(r"(^id$|_id$|^s_?no$|^no$|^index$|^row_?num$|^rank$|^code$|_code$)", re.I)
+_MEASURE_HINT = re.compile(
+    r"(sales|net_amt|amt|amount|revenue|units?|qty|quantity|count|margin|profit|total|"
+    r"value|price|cost|spend|target|pct|percent|rate)",
+    re.I,
+)
+_CHANGE_HINT = re.compile(r"(change|delta|diff|variance|growth|pct|percent|rate_of)", re.I)
+_PERCENT_NAME = re.compile(r"(pct|percent|_rate$|^rate|growth|share)", re.I)
+_CHANGE_INTENT = re.compile(
+    r"(declin\w*|grow\w*|lost|lose|loss|gain\w*|drop\w*|fell|fall\w*|increas\w*|decreas\w*|"
+    r"change|improv\w*|worse|better|down|up\b|momentum)",
+    re.I,
+)
+
+
+def _is_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def _cell(row: list[Any], i: int | None) -> Any:
+    return row[i] if isinstance(i, int) and 0 <= i < len(row) else None
+
+
+def _fmt(v: Any) -> str:
+    if not _is_num(v):
+        return "" if v is None else str(v)
+    x = float(v)
+    a = abs(x)
+    if a >= 1e9:
+        return f"{x / 1e9:,.2f}B"
+    if a >= 1e6:
+        return f"{x / 1e6:,.2f}M"
+    if a >= 1e4:
+        return f"{x / 1e3:,.1f}k"
+    s = f"{x:,.2f}"
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s
+
+
+def _pct(x: float) -> str:
+    return f"{x:+.1f}%"
+
+
+def _iso_date(v: Any) -> str | None:
+    if isinstance(v, datetime):
+        return v.date().isoformat()
+    if isinstance(v, date):
+        return v.isoformat()
+    if isinstance(v, str):
+        s = v.strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}([ T].*)?", s):
+            return s[:10]
+        if re.fullmatch(r"\d{4}-\d{2}", s):
+            return s
+    return None
+
+
+def _classify(columns: list[str], rows: list[list[Any]]) -> tuple[list[int], int | None, list[int]]:
+    numeric: list[int] = []
+    text: list[int] = []
+    temporal: int | None = None
+    for c in range(len(columns)):
+        vals = [r[c] for r in rows if c < len(r) and r[c] is not None]
+        if not vals:
+            continue
+        if all(_is_num(v) for v in vals):
+            numeric.append(c)
+            continue
+        if all(_iso_date(v) for v in vals):
+            if temporal is None:
+                temporal = c
+            continue
+        text.append(c)
+    return numeric, temporal, text
+
+
+def _pick_measure(columns: list[str], numeric: list[int]) -> int | None:
+    pool = [i for i in numeric if not _ID_RE.search(columns[i] or "")]
+    if not pool:
+        return None
+    hinted = [i for i in pool if _MEASURE_HINT.search(columns[i] or "")]
+    return hinted[0] if hinted else pool[0]
+
+
+def _pick_change(columns: list[str], numeric: list[int]) -> int | None:
+    for i in numeric:
+        if _CHANGE_HINT.search(columns[i] or "") and not _ID_RE.search(columns[i] or ""):
+            return i
+    return None
+
+
+def _direction(v: float) -> str:
+    if v > 0:
+        return "rose"
+    if v < 0:
+        return "fell"
+    return "was flat"
+
+
+def _rank(columns: list[str], rows: list[list[Any]], label: int, key: int, change: bool) -> str:
+    """Top 3 by `key`, with share of the total and the lead over #2."""
+    name = columns[key]
+    is_pct = bool(_PERCENT_NAME.search(name or ""))
+    pairs = [(str(_cell(r, label)), float(_cell(r, key))) for r in rows if _is_num(_cell(r, key))]
+    if len(pairs) < 2:
+        return ""
+    # A pure loss column is read most-negative-first, everything else largest-first.
+    losses = change and all(v <= 0 for _, v in pairs)
+    ordered = sorted(pairs, key=lambda p: p[1], reverse=not losses)
+    head = ordered[:3]
+    total = sum(v for _, v in pairs)
+    if is_pct:
+        shown = " · ".join(f"{nm} {_pct(v)}" for nm, v in head)
+    elif change:
+        shown = " · ".join(f"{nm} {_fmt(v)}" for nm, v in head)
+    else:
+        shown = " · ".join(
+            f"{nm} {_fmt(v)} ({(v / total * 100.0) if total else 0:.0f}% of total)" for nm, v in head
+        )
+    verb = "Biggest drop" if losses else ("Biggest gain" if change else f"Largest {name}")
+    out = f"{verb}: {shown}."
+    if not change and not is_pct and len(ordered) >= 2 and ordered[1][1] != 0:
+        gap = (ordered[0][1] / ordered[1][1] - 1.0) * 100.0
+        out += f" {ordered[0][0]} leads {ordered[1][0]} by {gap:.1f}%."
+    return out
+
+
+def _timeseries(columns: list[str], rows: list[list[Any]], dt: int, measure: int) -> str:
+    """First-vs-last reading using k-day means, so one noisy day cannot flip the story."""
+    pairs: list[tuple[str, float]] = []
+    for r in rows:
+        d = _iso_date(r[dt]) if dt < len(r) else None
+        v = r[measure] if measure < len(r) else None
+        if d and _is_num(v):
+            pairs.append((d, float(v)))
+    if len(pairs) < 5 or len(pairs) != len(rows):
+        return ""
+    # Chronological regardless of the SQL's ORDER BY: "first" must mean earliest,
+    # otherwise a DESC result reverses the direction of the change.
+    pairs.sort(key=lambda p: p[0])
+    n = len(pairs)
+    vals = [v for _, v in pairs]
+    k = max(1, min(7, n // 6))
+    first = sum(vals[:k]) / k
+    last = sum(vals[-k:]) / k
+    mean = sum(vals) / n
+    name = columns[measure]
+    change = ((last / first - 1.0) * 100.0) if first else 0.0
+    start, end = pairs[0][0], pairs[-1][0]
+    lo, hi = min(vals), max(vals)
+
+    def _per_day(v: float) -> str:
+        return f"{_fmt(v)}/day" if not _PERCENT_NAME.search(name or "") else _fmt(v)
+
+    first_w = f"first {k} days" if k > 1 else "first day"
+    last_w = f"last {k} days" if k > 1 else "last day"
+    return (
+        f"{start} → {end}: {name} averaged {_per_day(mean)} (range {_fmt(lo)}–{_fmt(hi)}); "
+        f"the {first_w} averaged {_per_day(first)} and the {last_w} {_per_day(last)} ({_pct(change)})."
+    )
+
+
+def _single(columns: list[str], row: list[Any]) -> str:
+    order = [i for i in range(len(columns)) if i < len(row)]
+    ordered = [i for i in order if not _is_num(row[i])] + [i for i in order if _is_num(row[i])]
+    parts = []
+    for i in ordered[:4]:
+        val = row[i]
+        if val is None:
+            continue
+        parts.append(f"{columns[i]} = {_fmt(val) if _is_num(val) else str(val).strip()}")
+    if not parts:
+        return ""
+    return "Result: " + "; ".join(parts) + "."
+
+
+def _two_way(columns: list[str], rows: list[list[Any]], label: int, measure: int | None, change: int | None) -> str:
+    a, b = rows[0], rows[1]
+    name_a = str(_cell(a, label)).strip()
+    name_b = str(_cell(b, label)).strip()
+    if not name_a or not name_b:
+        return ""
+    if change is not None and _is_num(_cell(a, change)) and _is_num(_cell(b, change)):
+        va, vb = float(_cell(a, change)), float(_cell(b, change))
+        is_pct = bool(_PERCENT_NAME.search(columns[change] or ""))
+        fa = _pct(va) if is_pct else _fmt(va)
+        fb = _pct(vb) if is_pct else _fmt(vb)
+        out = f"{name_a} {_direction(va)} ({fa}) and {name_b} {_direction(vb)} ({fb})."
+        if va and vb and (va > 0) == (vb > 0):
+            faster = name_a if abs(va) > abs(vb) else name_b
+            word = "growing" if va > 0 else "falling"
+            out += f" {faster} is {word} faster ({fa} vs {fb})."
+        elif va and vb:
+            out += " They moved in opposite directions."
+        return out
+    if measure is None:
+        return ""
+    va = float(_cell(a, measure)) if _is_num(_cell(a, measure)) else None
+    vb = float(_cell(b, measure)) if _is_num(_cell(b, measure)) else None
+    if va is None or vb is None:
+        return ""
+    name = columns[measure]
+    out = f"{name_a} = {_fmt(va)}, {name_b} = {_fmt(vb)}."
+    if vb:
+        out += f" {name_a} is {abs(va / vb - 1.0) * 100.0:.1f}% {'higher' if va >= vb else 'lower'} than {name_b}."
+    return out
+
+
+def interpret_results(question: str, columns: list[str], rows: list[list[Any]]) -> str:
+    """Return one short, factual sentence about the rows, or "" when unsure.
+
+    Computed entirely on this machine, so it can never widen the data boundary:
+    the numbers it states already reached the UI table.
+    """
+    if not columns or not rows:
+        return ""
+    n = len(rows)
+    numeric, temporal, text = _classify(columns, rows)
+    if not numeric:
+        return ""
+
+    measure = _pick_measure(columns, numeric)
+    change = _pick_change(columns, numeric)
+    label = temporal if temporal is not None else (text[0] if text else None)
+
+    out = ""
+    if n == 1:
+        out = _single(columns, rows[0])
+    elif n == 2 and label is not None:
+        out = _two_way(columns, rows, label, measure if measure != label else None, change)
+    elif 2 <= n <= 25 and label is not None and temporal is None and measure is not None:
+        intent = bool(_CHANGE_INTENT.search(question or ""))
+        key = change if (intent and change is not None) else measure
+        out = _rank(columns, rows, label, key, change=(key == change))
+    elif temporal is not None and measure is not None:
+        uniq = len({_iso_date(r[temporal]) for r in rows if temporal < len(r)})
+        # One row per date only: a date+branch table needs the chart, not a sentence.
+        if uniq == n:
+            out = _timeseries(columns, rows, temporal, measure)
+    if not out and measure is not None and n >= 3:
+        vals = [float(r[measure]) for r in rows if _is_num(r[measure] if measure < len(r) else None)]
+        if len(vals) == n:
+            mean = sum(vals) / n
+            out = (
+                f"{columns[measure]}: average {_fmt(mean)}, "
+                f"range {_fmt(min(vals))}–{_fmt(max(vals))} across {n} rows."
+            )
+
+    out = re.sub(r"\s+", " ", out).strip()
+    if len(out) > 420:
+        out = out[:417].rsplit(" ", 1)[0] + "…"
+    return out

@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+venv/
+env/
+ENV/
+
+# Environment variables (never commit!)
+.env
+.env.local
+.env.*
+*.env
+
+# Data files
+data/
+*.duckdb
+*.db
+*.sqlite
+
+# Logs
+logs/
+*.log
+
+# Uploads and statics
+uploads/
+static/
+
+# Session and cache
+.sessions/
+__pycache__/
+.coverage
+
+# pytest
+.pytest_cache/
+htmlcov/
+
+# AI model outputs
+_qa/
+
+# SSE temporary files
+*.sse
+
+# PowerBI/Office files
+*.xlsx
+*.xls
+
+# Docker
+.dockerignore
+
+# Jupyter
+.ipynb_checkpoints/
+
+# VS Code
+.vscode/
+*.code-workspace
+
+# OS
+.DS_Store
+```
