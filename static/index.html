@@ -1,0 +1,1350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SQL &amp; Analytics Console v2 — Enterprise</title>
+<style>
+:root{
+  --bg:#0d1117;--bg2:#161b22;--bg3:#1f2631;--border:#2d3646;
+  --accent:#3b82f6;--green:#22c55e;--yellow:#f59e0b;--red:#ef4444;--purple:#a855f7;
+  --text:#e6edf3;--text2:#9da7b3;--text3:#6e7681;
+  --mono:'Cascadia Code','Consolas',monospace;--font:'Segoe UI',system-ui,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0;}
+html,body{height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14px;}
+#app{display:grid;grid-template-columns:288px 1fr;grid-template-rows:52px 1fr;grid-template-areas:"top top" "side main";height:100vh;overflow:hidden;}
+header{grid-area:top;background:var(--bg2);border-bottom:1px solid var(--border);display:flex;align-items:center;padding:0 16px;gap:8px;}
+.logo{font-weight:700;font-size:15px;display:flex;align-items:center;gap:8px;white-space:nowrap;}
+.spacer{flex:1;}
+.pill{font-size:11px;padding:3px 9px;border-radius:999px;background:var(--bg3);border:1px solid var(--border);color:var(--text2);font-family:var(--mono);}
+.pill.ok{color:var(--green);border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.1);}
+.pill.warn{color:var(--yellow);border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.1);}
+.pill.err{color:var(--red);border-color:rgba(239,68,68,.35);background:rgba(239,68,68,.1);}
+button{cursor:pointer;font-family:inherit;}
+.btn{padding:6px 11px;border-radius:7px;border:1px solid var(--border);background:var(--bg3);color:var(--text2);font-size:12px;}
+.btn:hover{border-color:var(--accent);color:var(--text);}
+.btn:disabled{opacity:.45;cursor:not-allowed;}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;}
+aside{grid-area:side;background:var(--bg2);border-right:1px solid var(--border);overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:14px;}
+.sec-title{font-size:10px;text-transform:uppercase;letter-spacing:1px;color:var(--text3);font-weight:700;margin-bottom:6px;}
+select,input[type=text],input[type=password]{width:100%;background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:7px;padding:7px 9px;font-size:12.5px;outline:none;}
+select:focus,input:focus{border-color:var(--accent);}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;font-size:12px;color:var(--text2);}
+.dropzone{border:1.5px dashed var(--border);border-radius:8px;padding:10px;text-align:center;font-size:11.5px;color:var(--text3);cursor:pointer;margin-top:6px;}
+.dropzone:hover,.dropzone.drag{border-color:var(--accent);color:var(--text);background:rgba(59,130,246,.08);}
+.db-chip{display:flex;align-items:center;gap:6px;background:var(--bg3);border:1px solid var(--border);border-radius:6px;padding:5px 8px;font-size:11.5px;margin-top:5px;}
+.db-chip span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.db-chip button{background:none;border:none;color:var(--text3);font-size:12px;}
+.db-chip button:hover{color:var(--red);}
+.schema-tbl{font-size:11.5px;margin-top:6px;padding:5px 7px;background:var(--bg3);border-radius:6px;}
+.schema-tbl b{color:var(--accent);cursor:pointer;display:block;}
+.schema-cols{font-size:10.5px;color:var(--text2);margin-top:3px;display:none;font-family:var(--mono);}
+.schema-tbl.open .schema-cols{display:block;}
+.side-tabs{display:flex;gap:4px;border-bottom:1px solid var(--border);padding-bottom:8px;}
+.side-tab{flex:1;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg3);color:var(--text2);font-size:11.5px;text-align:center;font-weight:600;}
+.side-tab.active{background:var(--accent);border-color:var(--accent);color:#fff;}
+.staged-card{background:var(--bg3);border:1px solid var(--border);border-radius:7px;padding:7px 9px;margin-top:6px;font-size:11.5px;cursor:grab;}
+.staged-card:active{cursor:grabbing;}
+.staged-card:hover{border-color:var(--accent);}
+.staged-hdr{display:flex;align-items:center;gap:6px;justify-content:space-between;font-weight:600;color:#93c5fd;}
+.staged-meta{font-size:10.5px;color:var(--text3);margin-top:3px;}
+.staged-cols{font-size:10.5px;color:var(--text2);margin-top:4px;font-family:var(--mono);word-break:break-word;}
+textarea.drag-over{border-color:var(--green)!important;background:rgba(34,197,94,.08)!important;}
+main{grid-area:main;display:flex;flex-direction:column;overflow:hidden;}
+.examples{padding:10px 18px;border-bottom:1px solid var(--border);display:flex;gap:7px;flex-wrap:wrap;}
+.ex{font-size:11.5px;padding:4px 10px;border-radius:999px;border:1px solid var(--border);background:var(--bg2);color:var(--text2);}
+.ex:hover{border-color:var(--accent);color:var(--text);}
+#chat{flex:1;overflow-y:auto;padding:20px;display:flex;flex-direction:column;gap:18px;}
+.u-msg{align-self:flex-end;background:var(--accent);color:#fff;padding:10px 15px;border-radius:16px 16px 4px 16px;max-width:72%;white-space:pre-wrap;}
+.a-msg{align-self:flex-start;width:100%;max-width:960px;display:flex;flex-direction:column;gap:8px;}
+.card{background:var(--bg2);border:1px solid var(--border);border-radius:9px;overflow:hidden;}
+.card-hdr{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:12px;color:var(--text2);flex-wrap:wrap;}
+.card-body{padding:12px 14px;font-size:13.5px;line-height:1.6;white-space:pre-wrap;}
+.steps{padding:8px 12px;font-family:var(--mono);font-size:11.5px;color:var(--text2);max-height:180px;overflow-y:auto;display:none;}
+.steps.open{display:block;}
+pre.sql{padding:12px;font-family:var(--mono);font-size:12px;overflow-x:auto;color:#93c5fd;white-space:pre-wrap;}
+.tbl-wrap{max-height:280px;overflow:auto;}
+table{width:100%;border-collapse:collapse;font-size:12.5px;}
+th{background:var(--bg3);text-align:left;padding:7px 10px;font-size:11px;color:var(--text2);position:sticky;top:0;border-bottom:1px solid var(--border);}
+td{padding:6px 10px;border-bottom:1px solid var(--border);}
+.input-bar{padding:12px 18px;border-top:1px solid var(--border);background:var(--bg2);display:flex;gap:10px;align-items:flex-end;}
+textarea{flex:1;background:var(--bg3);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:10px 12px;font-family:inherit;font-size:13.5px;resize:none;outline:none;max-height:120px;}
+textarea:focus{border-color:var(--accent);}
+.modal-backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:100;align-items:center;justify-content:center;}
+.modal-backdrop.show{display:flex;}
+.mbox{background:var(--bg2);border:1px solid var(--border);border-radius:12px;width:92vw;max-width:720px;max-height:88vh;display:flex;flex-direction:column;overflow:hidden;}
+.mhdr{padding:14px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;font-weight:700;}
+.mbody{padding:18px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;}
+.test-row{display:flex;justify-content:space-between;padding:6px 10px;background:var(--bg3);border-radius:6px;font-size:12px;font-family:var(--mono);gap:8px;align-items:center;}
+.err-banner{color:var(--red);font-size:12px;padding:6px 10px;background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.3);border-radius:6px;display:none;}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="logo">🗄️ SQL &amp; Analytics Console v2</div>
+    <span class="pill ok" id="hdr-model">Model: loading…</span>
+    <span class="pill" id="hdr-user" style="display:none;"></span>
+    <div class="spacer"></div>
+    <button class="btn" id="btn-new-chat">🗑️ New Chat</button>
+    <button class="btn" id="btn-admin" style="display:none;">👥 Org Admin</button>
+    <button class="btn primary" id="btn-settings" style="display:none;">⚙️ Settings &amp; Keys</button>
+    <button class="btn" id="btn-logout" style="display:none;">Sign Out</button>
+  </header>
+
+  <aside>
+    <div>
+      <div class="sec-title">Main Model</div>
+      <select id="main-model"></select>
+      <div style="margin-top:8px;">
+        <div class="sec-title">Execution Mode</div>
+        <select id="exec-mode">
+          <option value="auto" selected>Auto (Smart Routing)</option>
+          <option value="hybrid">Hybrid (Chat + SQL + Results)</option>
+          <option value="sql_only">SQL Only (Minimal Tokens)</option>
+          <option value="chat_only">Chat Only (No DB Query)</option>
+        </select>
+      </div>
+      <div class="row">
+        <span>Enable Critic</span>
+        <input type="checkbox" id="critic-on">
+      </div>
+      <div style="margin-top:6px;">
+        <div class="sec-title">Critic Model</div>
+        <select id="critic-model"></select>
+      </div>
+      <div style="margin-top:8px;">
+        <div class="sec-title">Timezone</div>
+        <select id="tz">
+          <option value="Asia/Qatar">Asia/Qatar</option>
+          <option value="Asia/Karachi">Asia/Karachi</option>
+          <option value="UTC">UTC</option>
+          <option value="America/New_York">America/New_York</option>
+          <option value="Europe/London">Europe/London</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="side-tabs">
+      <button class="side-tab active" id="tab-db">🗄️ DB</button>
+      <button class="side-tab" id="tab-docs">📄 Docs (<span id="docs-cnt">0</span>)</button>
+      <button class="side-tab" id="tab-stg">🧪 Staging (<span id="stg-cnt">0</span>)</button>
+    </div>
+
+    <div id="panel-db">
+      <div class="sec-title">Databases (Multi-DB · Read-Only)</div>
+      <div id="db-list"></div>
+      <div class="dropzone" id="dz" style="display:none;">
+        ＋ Drop .duckdb / .xlsx / .csv / .parquet / .sqlite
+      </div>
+      <input type="file" id="file-in" multiple accept=".duckdb,.xlsx,.xls,.csv,.tsv,.parquet,.sqlite,.db" style="display:none">
+      <div style="margin-top:12px;">
+        <div class="sec-title">Schema</div>
+        <div id="schema-box"></div>
+      </div>
+    </div>
+
+    <div id="panel-docs" style="display:none;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <div class="sec-title" style="margin:0;">My Uploaded Docs (Isolated)</div>
+        <button class="btn" id="btn-clear-stg" style="padding:2px 7px;font-size:10.5px;">Clear All</button>
+      </div>
+      <div class="dropzone" id="dz-doc">
+        ＋ Upload .xlsx / .csv / .tsv Report
+      </div>
+      <div id="docs-list" style="margin-top:6px;"></div>
+    </div>
+
+    <div id="panel-stg" style="display:none;">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+        <div class="sec-title" style="margin:0;">My Staging (Isolated SQL &amp; ML)</div>
+        <button class="btn" id="btn-quick-predict" style="padding:2px 7px;font-size:10.5px;">📈 Predict 14d</button>
+      </div>
+      <textarea id="stg-sql" rows="3" placeholder="CREATE TABLE staging.my_prep AS SELECT ... (prod stays read-only)" style="width:100%;font-family:var(--mono);font-size:11px;padding:6px;"></textarea>
+      <button class="btn primary" id="btn-run-stg" style="width:100%;margin-top:5px;padding:5px;">▶ Run in Staging</button>
+      <div id="stg-sql-msg" style="font-size:11px;margin-top:4px;color:var(--text2);"></div>
+      <div id="staged-list" style="margin-top:6px;"></div>
+    </div>
+  </aside>
+
+  <main>
+    <div class="examples" id="examples-bar"></div>
+    <div id="chat"></div>
+    <div class="input-bar">
+      <button class="btn" id="btn-upload-rpt" title="Upload Excel/CSV/TSV report to isolated staging">📎 Report</button>
+      <input type="file" id="stg-in" multiple accept=".xlsx,.xls,.csv,.tsv" style="display:none">
+      <textarea id="q" rows="1" placeholder="Ask a database, SQL, Power BI, date question, or paste report data + instructions…"></textarea>
+      <button class="btn primary" id="send-btn">Send ➤</button>
+    </div>
+  </main>
+</div>
+
+<!-- Table Inspector Modal -->
+<div id="insp-modal" class="modal-backdrop" style="z-index:110;">
+  <div class="mbox" style="max-width:1050px;width:95vw;max-height:90vh;">
+    <div class="mhdr">
+      <span id="insp-title">📋 Table Inspector</span>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <span id="insp-status" class="pill ok">0 rows</span>
+        <button id="insp-more" class="btn primary" style="display:none;">Load Next 2,000</button>
+        <button class="btn" id="insp-close">✕</button>
+      </div>
+    </div>
+    <div class="mbody" style="padding:0;overflow:auto;">
+      <table id="insp-tbl"><thead></thead><tbody></tbody></table>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Modal (Admin) -->
+<div id="modal" class="modal-backdrop">
+  <div class="mbox">
+    <div class="mhdr">
+      <span>⚙️ API Keys, Failover Chain &amp; Live Key Tester</span>
+      <button class="btn" id="btn-close-settings">✕</button>
+    </div>
+    <div class="mbody">
+      <div style="font-size:12px;color:var(--text2);">Failover order: Selected Primary → Gemini → Groq → OpenRouter → Local Ollama (qwen2.5-coder:3b → qwen3.5:4b)</div>
+      <div>
+        <div class="sec-title">Gemini API Key <span id="k-gem"></span></div>
+        <input type="password" id="in-gem" placeholder="Leave blank to keep existing key">
+      </div>
+      <div>
+        <div class="sec-title">Groq API Key <span id="k-groq"></span></div>
+        <input type="password" id="in-groq" placeholder="Leave blank to keep existing key">
+      </div>
+      <div>
+        <div class="sec-title">OpenRouter API Key <span id="k-or"></span></div>
+        <input type="password" id="in-or" placeholder="Leave blank to keep existing key">
+      </div>
+      <div>
+        <div class="sec-title">Ollama Base URL</div>
+        <input type="text" id="in-ollama" value="http://127.0.0.1:11434">
+      </div>
+      <div>
+        <div class="sec-title" style="display:flex;justify-content:space-between;">
+          <span>Max Output Tokens</span>
+          <span id="val-max-tok" style="color:var(--accent);font-family:var(--mono);">2048</span>
+        </div>
+        <input type="range" id="in-max-tok" min="512" max="8192" step="256" value="2048" style="width:100%;accent-color:var(--accent);">
+      </div>
+      <div class="err-banner" id="settings-err"></div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn" id="btn-test-keys">🔌 Test All Keys &amp; Models</button>
+        <div class="spacer"></div>
+        <button class="btn primary" id="btn-save-settings">Save Settings</button>
+      </div>
+      <div id="test-results" style="display:flex;flex-direction:column;gap:6px;"></div>
+
+      <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px;">
+        <div class="sec-title">🔐 My Security</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input type="password" id="sec-cur" placeholder="Current password" style="flex:1;min-width:140px;">
+          <input type="password" id="sec-new" placeholder="New password (10+ chars)" style="flex:1;min-width:140px;">
+          <button class="btn" onclick="changePassword()">Change Password</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
+          <span id="mfa-state" class="pill">MFA: —</span>
+          <button class="btn" onclick="mfaEnroll()">Set up authenticator</button>
+          <input type="text" id="mfa-code" inputmode="numeric" placeholder="6-digit code" style="width:130px;">
+          <button class="btn" onclick="mfaActivate()">Activate</button>
+          <button class="btn" onclick="mfaDisable()">Disable MFA</button>
+        </div>
+        <div id="mfa-box" style="font-size:11px;color:var(--text2);margin-top:6px;word-break:break-all;"></div>
+        <div class="err-banner" id="sec-msg"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Org Admin & Telemetry Modal -->
+<div id="admin-modal" class="modal-backdrop" style="z-index:115;">
+  <div class="mbox" style="max-width:860px;">
+    <div class="mhdr">
+      <span>👥 Organization User Management, Telemetry &amp; Security Audit</span>
+      <button class="btn" id="btn-close-admin">✕</button>
+    </div>
+    <div class="mbody">
+      <div id="telemetry-box" class="test-row">Loading telemetry…</div>
+      <div class="sec-title">Create User (100+ Org Rollout)</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 120px 90px;gap:8px;">
+        <input type="text" id="nu-user" placeholder="username (e.g. analyst1)">
+        <input type="password" id="nu-pass" placeholder="password (min 10 chars)">
+        <select id="nu-role">
+          <option value="analyst">analyst</option>
+          <option value="viewer">viewer</option>
+          <option value="admin">admin</option>
+        </select>
+        <button class="btn primary" id="btn-create-user">Add</button>
+      </div>
+      <div class="err-banner" id="admin-err"></div>
+      <div class="sec-title">Users</div>
+      <div id="users-list" style="display:flex;flex-direction:column;gap:6px;max-height:200px;overflow:auto;"></div>
+      <div class="sec-title">Recent Security &amp; Leak Guard Events</div>
+      <div id="audit-list" style="display:flex;flex-direction:column;gap:4px;max-height:160px;overflow:auto;"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Login / Bootstrap Modal -->
+<div id="auth-modal" class="modal-backdrop" style="z-index:200;">
+  <div class="mbox" style="max-width:440px;">
+    <div class="mhdr">
+      <span id="auth-title">🔐 Sign In — SQL &amp; Analytics Console</span>
+    </div>
+    <div class="mbody">
+      <div id="auth-subtitle" style="font-size:12px;color:var(--text2);"></div>
+      <div>
+        <div class="sec-title">Username</div>
+        <input type="text" id="auth-user" autocomplete="username" placeholder="e.g. admin">
+      </div>
+      <div>
+        <div class="sec-title">Password (min 10 chars for setup)</div>
+        <input type="password" id="auth-pass" autocomplete="current-password" placeholder="Enter password">
+      </div>
+      <div id="auth-mfa-wrap" style="display:none;">
+        <div class="sec-title">Authenticator code</div>
+        <input type="text" id="auth-mfa" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code">
+      </div>
+      <div class="err-banner" id="auth-err"></div>
+      <button class="btn primary" id="btn-auth-submit" style="width:100%;padding:9px;">Sign In</button>
+      <button class="btn" id="btn-sso" style="display:none;width:100%;padding:9px;margin-top:8px;" onclick="location.href='/api/auth/sso/login'">Sign in with SSO</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const ssoError = new URLSearchParams(location.search).get('sso_error') || '';
+let sessionId = 'v2_' + Math.random().toString(36).slice(2, 10);
+let sending = false;
+let maxOutputTokens = 2048;
+let currentUser = null;
+let authNeedsSetup = false;
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/`/g, '&#96;');
+}
+
+async function apiFetch(url, opts = {}) {
+  const r = await fetch(url, opts);
+  if (r.status === 401) {
+    showAuthModal(false, 'Session expired or authentication required.');
+    throw new Error('Authentication required.');
+  }
+  return r;
+}
+
+function appendSystemNotice(text, isErr = false) {
+  const note = document.createElement('div');
+  note.className = 'a-msg';
+  const card = document.createElement('div');
+  card.className = 'card';
+  const body = document.createElement('div');
+  body.className = 'card-body';
+  if (isErr) body.style.color = 'var(--red)';
+  body.textContent = text;
+  card.appendChild(body);
+  note.appendChild(card);
+  $('chat').appendChild(note);
+  $('chat').scrollTop = $('chat').scrollHeight;
+}
+
+function showAuthModal(needsSetup, msg = '') {
+  authNeedsSetup = !!needsSetup;
+  $('auth-title').textContent = needsSetup
+    ? '🏢 Initialize Organization Admin Account'
+    : '🔐 Sign In — SQL & Analytics Console';
+  $('auth-subtitle').textContent = needsSetup
+    ? 'First-time setup: create the initial organization administrator (password >= 10 characters).'
+    : 'Enter your organization credentials to access your isolated workspace.';
+  $('btn-auth-submit').textContent = needsSetup ? 'Create Admin & Enter' : 'Sign In';
+  const shown = msg || (ssoError ? `SSO sign-in failed (${ssoError}).` : '');
+  $('auth-err').style.display = shown ? 'block' : 'none';
+  $('auth-err').textContent = shown;
+  if (!needsSetup) {
+    fetch('/api/auth/status').then(r => r.json()).then(d => {
+      $('btn-sso').style.display = d.sso_enabled ? '' : 'none';
+      if (d.sso_enabled) $('btn-sso').textContent = 'Sign in with ' + (d.sso_label || 'SSO');
+    }).catch(() => {});
+  } else {
+    $('btn-sso').style.display = 'none';
+  }
+  $('auth-modal').classList.add('show');
+}
+
+async function submitAuth() {
+  const username = $('auth-user').value.trim();
+  const password = $('auth-pass').value;
+  const totp_code = $('auth-mfa').value.trim();
+  $('auth-err').style.display = 'none';
+  const ep = authNeedsSetup ? '/api/auth/bootstrap' : '/api/auth/login';
+  const r = await fetch(ep, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password, totp_code }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.headers.get('X-MFA-Required')) {
+      $('auth-mfa-wrap').style.display = '';
+      $('auth-mfa').focus();
+    }
+    $('auth-err').textContent = d.detail || 'Authentication failed.';
+    $('auth-err').style.display = 'block';
+    return;
+  }
+  $('auth-pass').value = '';
+  $('auth-mfa').value = '';
+  $('auth-modal').classList.remove('show');
+  await bootWorkspace();
+}
+
+function setSecMsg(text, isErr = false) {
+  const el = $('sec-msg');
+  el.textContent = text || '';
+  el.style.display = text ? 'block' : 'none';
+  el.style.color = isErr ? 'var(--red)' : 'var(--text2)';
+}
+
+async function changePassword() {
+  setSecMsg('');
+  const r = await apiFetch('/api/auth/password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ current_password: $('sec-cur').value, new_password: $('sec-new').value }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) return setSecMsg(d.detail || 'Password change failed.', true);
+  $('sec-cur').value = '';
+  $('sec-new').value = '';
+  if (d.user) applyRoleUI(d.user);
+  setSecMsg('Password changed. Other sessions were signed out.');
+}
+
+async function mfaEnroll() {
+  setSecMsg('');
+  const r = await apiFetch('/api/auth/mfa/enroll', { method: 'POST' });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) return setSecMsg(d.detail || 'MFA enrollment failed.', true);
+  $('mfa-box').textContent = `Secret: ${d.secret} — add it to your authenticator, then enter a code and click Activate. URI: ${d.otpauth_uri}`;
+  $('mfa-code').focus();
+}
+
+async function mfaActivate() {
+  setSecMsg('');
+  const r = await apiFetch('/api/auth/mfa/activate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: $('mfa-code').value.trim() }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) return setSecMsg(d.detail || 'Activation failed.', true);
+  $('mfa-state').textContent = 'MFA: enabled';
+  $('mfa-state').className = 'pill ok';
+  $('mfa-box').textContent = '';
+  $('mfa-code').value = '';
+  setSecMsg('Multi-factor authentication is now enforced for your account.');
+}
+
+async function mfaDisable() {
+  setSecMsg('');
+  const r = await apiFetch('/api/auth/mfa/disable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: $('sec-cur').value, code: $('mfa-code').value.trim() }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) return setSecMsg(d.detail || 'Could not disable MFA.', true);
+  $('mfa-state').textContent = 'MFA: not enabled';
+  $('mfa-state').className = 'pill warn';
+  setSecMsg('Multi-factor authentication disabled.');
+}
+
+async function logout() {
+  await fetch('/api/auth/logout', { method: 'POST' });
+  currentUser = null;
+  $('chat').innerHTML = '';
+  showAuthModal(false);
+}
+
+function applyRoleUI(user) {
+  currentUser = user;
+  const isAdmin = user && user.role === 'admin';
+  const canWrite = user && (user.role === 'admin' || user.role === 'analyst');
+  $('hdr-user').textContent = `${user.username} (${user.role})`;
+  $('hdr-user').style.display = '';
+  $('btn-logout').style.display = '';
+  $('btn-settings').style.display = isAdmin ? '' : 'none';
+  $('btn-admin').style.display = isAdmin ? '' : 'none';
+  $('dz').style.display = isAdmin ? '' : 'none';
+  $('btn-upload-rpt').style.display = canWrite ? '' : 'none';
+  $('dz-doc').style.display = canWrite ? '' : 'none';
+  const mfaPill = $('mfa-state');
+  if (mfaPill) {
+    mfaPill.textContent = user.totp_enabled ? 'MFA: enabled' : 'MFA: not enabled';
+    mfaPill.className = 'pill ' + (user.totp_enabled ? 'ok' : 'warn');
+  }
+  $('btn-run-stg').disabled = !canWrite;
+  $('btn-quick-predict').disabled = !canWrite;
+}
+
+function renderExamples(schema, hasRetail) {
+  const bar = $('examples-bar');
+  bar.innerHTML = '';
+  const items = hasRetail
+    ? [
+        ['📅 June vs July + diff', 'Compare the net sales of June and July for each day with their difference and plot the graph'],
+        ['🔮 Forecast next 30 days', 'Predict the next 30 days of net_sales with a 95% confidence band and explain what drives the trend'],
+        ['⚠️ Stockout risk', 'Which branch-product combinations are at highest stockout risk given recent daily sales velocity?'],
+        ['🏥 Branches health', 'Summarize branch health: net sales, return rate %, and current stockout count by branch for the top 15 branches'],
+        ['📈 Trend + moving average', 'Plot daily net_sales with a 7-day moving average for the last 90 days'],
+        ['📊 Region growth ranking', 'Compare the last 30 days with the previous 30 days by region and rank the regions by growth'],
+        ['🗓️ Weekend vs weekday', 'Compare weekend vs weekday total and average daily net sales and receipt count'],
+        ['📉 Declining products', 'Which 5 products lost the most units sold in the last 90 days compared with the 90 days before?'],
+      ]
+    : [
+        ['🗂️ List tables & columns', 'How many tables are in the current database and what are their column structures?'],
+        ['📊 Top summary metrics', 'Summarize key numeric metrics across the main tables in the loaded schema'],
+        ['🔮 Forecast next 14 days', 'Predict the next 14 days for the primary dated metric and plot the forecast'],
+        ['🔍 Data quality check', 'Check the loaded tables for missing dates or potential anomalies'],
+      ];
+  for (const [label, q] of items) {
+    const btn = document.createElement('button');
+    btn.className = 'ex';
+    btn.textContent = label;
+    btn.addEventListener('click', () => { $('q').value = q; send(); });
+    bar.appendChild(btn);
+  }
+}
+
+async function init() {
+  const st = await (await fetch('/api/auth/status')).json();
+  if (!st.authenticated) {
+    showAuthModal(st.needs_setup);
+    return;
+  }
+  await bootWorkspace();
+}
+
+async function bootWorkspace() {
+  const catRes = await apiFetch('/api/catalog');
+  const cat = await catRes.json();
+  applyRoleUI(cat.user);
+  const opts = cat.models.map(m => `<option value="${esc(m.spec)}">${esc(m.label)}</option>`).join('');
+  $('main-model').innerHTML = opts;
+  $('critic-model').innerHTML = opts;
+  if (cat.settings.primary_model) $('main-model').value = cat.settings.primary_model;
+  if (cat.settings.critic_model) $('critic-model').value = cat.settings.critic_model;
+  $('critic-on').checked = !!cat.settings.critic_enabled;
+  if (cat.settings.max_output_tokens) {
+    maxOutputTokens = parseInt(cat.settings.max_output_tokens, 10);
+    $('in-max-tok').value = maxOutputTokens;
+    $('val-max-tok').textContent = maxOutputTokens;
+  }
+  updateHdr();
+  await refreshDB();
+}
+
+function updateHdr() {
+  $('hdr-model').textContent = $('main-model').value + ' · ' + $('exec-mode').value.toUpperCase();
+}
+
+async function newChat() {
+  await apiFetch('/api/session/clear', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId }),
+  }).catch(() => {});
+  sessionId = 'v2_' + Math.random().toString(36).slice(2, 10);
+  $('chat').innerHTML = '';
+}
+
+function switchSideTab(which) {
+  $('tab-db').classList.toggle('active', which === 'db');
+  $('tab-docs').classList.toggle('active', which === 'docs');
+  $('tab-stg').classList.toggle('active', which === 'stg');
+  $('panel-db').style.display = which === 'db' ? '' : 'none';
+  $('panel-docs').style.display = which === 'docs' ? '' : 'none';
+  $('panel-stg').style.display = which === 'stg' ? '' : 'none';
+}
+
+function _buildStagedCard(s, isDoc) {
+  const card = document.createElement('div');
+  card.className = 'staged-card';
+  card.draggable = true;
+  card.title = `Drag into chat box to bind @${s.full_name}`;
+  card.addEventListener('dragstart', ev => ev.dataTransfer.setData('text/plain', '@' + s.full_name));
+
+  const hdr = document.createElement('div');
+  hdr.className = 'staged-hdr';
+  const titleSpan = document.createElement('span');
+  titleSpan.textContent = `${isDoc ? '📄' : '🧪'} ${s.full_name}`;
+  hdr.appendChild(titleSpan);
+
+  const actions = document.createElement('span');
+  actions.style.display = 'flex';
+  actions.style.gap = '4px';
+
+  const btnInsp = document.createElement('button');
+  btnInsp.className = 'btn';
+  btnInsp.style.cssText = 'padding:1px 6px;font-size:10px;';
+  btnInsp.textContent = 'Inspect';
+  btnInsp.addEventListener('click', () => inspectStaged(s.table_name));
+  actions.appendChild(btnInsp);
+
+  if (isDoc && currentUser && currentUser.role !== 'viewer') {
+    const btnProm = document.createElement('button');
+    btnProm.className = 'btn';
+    btnProm.style.cssText = 'padding:1px 6px;font-size:10px;';
+    btnProm.textContent = '→Stage';
+    btnProm.addEventListener('click', () => promoteDoc(s.table_name));
+    actions.appendChild(btnProm);
+  }
+  if (currentUser && currentUser.role !== 'viewer') {
+    const btnDel = document.createElement('button');
+    btnDel.className = 'btn';
+    btnDel.style.cssText = 'padding:1px 6px;font-size:10px;';
+    btnDel.textContent = '✕';
+    btnDel.addEventListener('click', () => delStaged(s.table_name));
+    actions.appendChild(btnDel);
+  }
+  hdr.appendChild(actions);
+  card.appendChild(hdr);
+
+  const meta = document.createElement('div');
+  meta.className = 'staged-meta';
+  meta.textContent = `${s.source_name} (${s.source_type}) · ${Number(s.row_count).toLocaleString()} rows`;
+  card.appendChild(meta);
+
+  const cols = document.createElement('div');
+  cols.className = 'staged-cols';
+  cols.textContent = (s.columns || []).map(c => `${c.name} ${c.type}`).join(', ');
+  card.appendChild(cols);
+  return card;
+}
+
+async function refreshDB() {
+  const d = await (await apiFetch('/api/databases')).json();
+  renderExamples(d.schema, !!d.has_retail_schema);
+
+  const dbList = $('db-list');
+  dbList.innerHTML = '';
+  for (const x of d.databases || []) {
+    const chip = document.createElement('div');
+    chip.className = 'db-chip';
+    const sp = document.createElement('span');
+    sp.title = x.name;
+    sp.textContent = `${x.name} (${x.table_count}t)`;
+    chip.appendChild(sp);
+    if (currentUser && currentUser.role === 'admin') {
+      const btn = document.createElement('button');
+      btn.textContent = '✕';
+      btn.addEventListener('click', () => delDB(x.id));
+      chip.appendChild(btn);
+    }
+    dbList.appendChild(chip);
+  }
+
+  const schemaBox = $('schema-box');
+  schemaBox.innerHTML = '';
+  for (const [t, info] of Object.entries(d.schema || {})) {
+    const wrap = document.createElement('div');
+    wrap.className = 'schema-tbl';
+    const b = document.createElement('b');
+    b.textContent = `🗂 ${t} (${info.row_count})`;
+    b.addEventListener('click', () => wrap.classList.toggle('open'));
+    const colsDiv = document.createElement('div');
+    colsDiv.className = 'schema-cols';
+    colsDiv.textContent = (info.columns || []).map(c => `${c.name} ${c.type}`).join(', ');
+    wrap.appendChild(b);
+    wrap.appendChild(colsDiv);
+    schemaBox.appendChild(wrap);
+  }
+
+  const allStg = d.staging || [];
+  const docs = allStg.filter(x => (x.area || 'uploaded_doc') === 'uploaded_doc');
+  const stgs = allStg.filter(x => x.area === 'staging');
+  $('docs-cnt').textContent = docs.length;
+  $('stg-cnt').textContent = stgs.length;
+
+  const docsList = $('docs-list');
+  docsList.innerHTML = '';
+  if (docs.length) {
+    docs.forEach(s => docsList.appendChild(_buildStagedCard(s, true)));
+  } else {
+    docsList.innerHTML = '<div style="font-size:11.5px;color:var(--text3);margin-top:8px;">No uploaded docs yet.</div>';
+  }
+
+  const stagedList = $('staged-list');
+  stagedList.innerHTML = '';
+  if (stgs.length) {
+    stgs.forEach(s => stagedList.appendChild(_buildStagedCard(s, false)));
+  } else {
+    stagedList.innerHTML = '<div style="font-size:11.5px;color:var(--text3);margin-top:8px;">No staging tables yet. Run SQL above or run Predict 14d.</div>';
+  }
+}
+
+let _inspState = { tbl: '', offset: 0, total: 0, cols: [] };
+
+async function inspectStaged(tbl) {
+  _inspState = { tbl, offset: 0, total: 0, cols: [] };
+  $('insp-title').textContent = '📋 staging.' + tbl + ' (Local Inspector — never sent to LLM)';
+  $('insp-tbl').querySelector('thead').innerHTML = '';
+  $('insp-tbl').querySelector('tbody').innerHTML = '';
+  $('insp-modal').classList.add('show');
+  await loadMoreInspect();
+}
+
+async function loadMoreInspect() {
+  const { tbl, offset } = _inspState;
+  const r = await apiFetch(`/api/staging/${encodeURIComponent(tbl)}/inspect?offset=${offset}&limit=2000`);
+  const res = await r.json();
+  if (!r.ok) { appendSystemNotice(res.detail || 'Inspect failed', true); return; }
+  _inspState.total = res.total_rows || res.rows.length;
+  _inspState.cols = res.columns || [];
+  if (offset === 0) {
+    $('insp-tbl').querySelector('thead').innerHTML = `<tr>${_inspState.cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr>`;
+  }
+  const tbody = $('insp-tbl').querySelector('tbody');
+  const rows = res.rows || [];
+  _inspState.offset = offset + rows.length;
+  $('insp-more').style.display = res.has_more ? '' : 'none';
+
+  let i = 0;
+  function appendChunk() {
+    const frag = document.createDocumentFragment();
+    const end = Math.min(i + 200, rows.length);
+    for (; i < end; i++) {
+      const tr = document.createElement('tr');
+      tr.innerHTML = rows[i].map((v, idx) => `<td>${formatCell(v, _inspState.cols[idx])}</td>`).join('');
+      frag.appendChild(tr);
+    }
+    tbody.appendChild(frag);
+    $('insp-status').textContent = `Showing ${tbody.rows.length.toLocaleString()} of ${_inspState.total.toLocaleString()} rows`;
+    if (i < rows.length) requestAnimationFrame(appendChunk);
+  }
+  requestAnimationFrame(appendChunk);
+}
+
+async function promoteDoc(tbl) {
+  const r = await apiFetch(`/api/staging/${encodeURIComponent(tbl)}/promote`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  if (!r.ok) { const d = await r.json().catch(() => ({})); appendSystemNotice(d.detail || 'Promote failed', true); return; }
+  await refreshDB();
+  switchSideTab('stg');
+}
+
+async function runStagingSQL() {
+  const sql = $('stg-sql').value.trim();
+  if (!sql) return;
+  const r = await apiFetch('/api/staging/sql', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sql }) });
+  const d = await r.json().catch(() => ({}));
+  $('stg-sql-msg').style.color = r.ok ? 'var(--green)' : 'var(--red)';
+  $('stg-sql-msg').textContent = r.ok ? `OK (${(d.rows || []).length} rows)` : (d.detail || 'Error');
+  await refreshDB();
+}
+
+async function delStaged(tbl) {
+  await apiFetch('/api/staging/' + encodeURIComponent(tbl), { method: 'DELETE' });
+  await refreshDB();
+}
+
+async function clearStaging() {
+  await apiFetch('/api/staging', { method: 'DELETE' });
+  await refreshDB();
+}
+
+async function uploadFiles(files) {
+  const fd = new FormData();
+  for (const f of files) fd.append('files', f);
+  const r = await apiFetch('/api/databases/upload', { method: 'POST', body: fd });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { appendSystemNotice(d.detail || 'Database upload failed.', true); return; }
+  await refreshDB();
+}
+
+async function uploadStaging(files) {
+  const fd = new FormData();
+  for (const f of files) fd.append('files', f);
+  const r = await apiFetch('/api/staging/upload', { method: 'POST', body: fd });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) { appendSystemNotice(res.detail || 'Staging upload failed.', true); return; }
+  await refreshDB();
+  if (res.loaded && res.loaded.length) {
+    const info = res.loaded.map(x => `${x.filename} -> ${x.table} (${x.row_count} rows)`).join('; ');
+    appendSystemNotice(`📥 Loaded locally into isolated staging (raw rows withheld from LLM): ${info}`);
+  }
+}
+
+async function delDB(id) {
+  const r = await apiFetch('/api/databases/' + encodeURIComponent(id), { method: 'DELETE' });
+  if (!r.ok) { const d = await r.json().catch(() => ({})); appendSystemNotice(d.detail || 'Delete failed', true); return; }
+  await refreshDB();
+}
+
+async function send(overrideQuestion = null) {
+  const rawQ = overrideQuestion !== null ? String(overrideQuestion).trim() : $('q').value.trim();
+  const question = rawQ.replace(/Could not execute SQL cleanly \([^)]*\)\.\s*Please check the Schema panel or rephrase\.?/gi, '').trim() || rawQ;
+  if (!question || sending) return;
+  sending = true;
+  if (overrideQuestion === null) $('q').value = '';
+  $('send-btn').disabled = true;
+
+  const u = document.createElement('div');
+  u.className = 'u-msg';
+  u.textContent = question;
+  $('chat').appendChild(u);
+
+  const a = document.createElement('div');
+  a.className = 'a-msg';
+  a.innerHTML = `
+    <div class="card">
+      <div class="card-hdr" style="cursor:pointer">
+        <span>🧠 Thinking &amp; Execution Steps</span>
+        <span class="pill" data-role="badge">Running…</span>
+        <span style="margin-left:auto;font-size:11px;">▼</span>
+      </div>
+      <div class="steps open"></div>
+    </div>
+    <div class="card" data-role="answer" style="display:none;"></div>`;
+  a.querySelector('.card-hdr').addEventListener('click', () => a.querySelector('.steps').classList.toggle('open'));
+  $('chat').appendChild(a);
+  const stepsEl = a.querySelector('.steps');
+  const badgeEl = a.querySelector('[data-role=badge]');
+  const ansEl = a.querySelector('[data-role=answer]');
+
+  try {
+    const r = await apiFetch('/api/chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        question, model: $('main-model').value, execution_mode: $('exec-mode').value,
+        critic_enabled: $('critic-on').checked,
+        critic_model: $('critic-model').value, session_id: sessionId, timezone: $('tz').value,
+        max_tokens: maxOutputTokens,
+      }),
+    });
+    if (!r.ok) {
+      const errD = await r.json().catch(() => ({}));
+      badgeEl.textContent = 'Error';
+      badgeEl.className = 'pill err';
+      ansEl.innerHTML = `<div class="card-body" style="color:var(--red);">⚠️ ${esc(errD.detail || ('HTTP ' + r.status))}</div>`;
+      ansEl.style.display = '';
+      return;
+    }
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split('\n\n');
+      buf = parts.pop();
+      for (const p of parts) {
+        let ev = '', data = '';
+        for (const l of p.split('\n')) {
+          if (l.startsWith('event: ')) ev = l.slice(7).trim();
+          if (l.startsWith('data: ')) data = l.slice(6).trim();
+        }
+        if (!ev || !data) continue;
+        let d;
+        try { d = JSON.parse(data); } catch { continue; }
+        if (ev === 'thinking') {
+          const line = document.createElement('div');
+          line.textContent = '• ' + d.step;
+          stepsEl.appendChild(line);
+          stepsEl.scrollTop = 9999;
+        } else if (ev === 'result') {
+          badgeEl.textContent = `Turn #${d.turn_index} · ${d.executed_spec}` + (d.used_fallback ? ' (FAILOVER)' : '');
+          badgeEl.className = 'pill ' + (d.used_fallback ? 'warn' : 'ok');
+          stepsEl.classList.remove('open');
+          let html = `<div class="card-hdr">
+            <span class="pill ${d.mode === 'HYBRID' || d.mode === 'SQL_ONLY' ? 'ok' : ''}">${esc(d.mode)}</span>
+            <span class="pill">${esc(d.executed_provider)}:${esc(d.executed_model)}</span>
+            ${d.used_fallback ? `<span class="pill warn">Failover: ${esc(d.fallback_reason)}</span>` : ''}
+            <button class="btn" data-role="rerun" style="margin-left:auto;padding:2px 8px;font-size:11px;" title="Recalculate live from database">↻ Recalculate</button>
+          </div>` + (d.chat_response ? `<div class="card-body">${esc(d.chat_response)}</div>` : '');
+          if (d.insights && d.insights.length) {
+            html += `<div style="border-top:1px solid var(--border);padding:10px 14px;">
+              <div style="font-size:10.5px;font-weight:700;letter-spacing:.06em;color:var(--text2);text-transform:uppercase;margin-bottom:5px;">Key insights</div>` +
+              d.insights.map(t => `<div style="display:flex;gap:8px;font-size:13px;line-height:1.55;padding:2px 0;"><span style="color:#60a5fa;">•</span><span>${esc(t)}</span></div>`).join('') +
+              `</div>`;
+          }
+          if (d.sql) {
+            html += `<div style="border-top:1px solid var(--border);"><pre class="sql">${esc(d.sql)}</pre></div>`;
+          }
+          if (d.chart && d.chart.series && d.chart.series.length) {
+            html += `<div style="border-top:1px solid var(--border);padding:12px;"><div style="font-size:12px;font-weight:600;margin-bottom:8px;color:var(--text);">${esc(d.chart.title || 'Chart')}</div><canvas class="live-chart" width="860" height="320" style="width:100%;max-height:320px;background:#0b0f14;border-radius:8px;"></canvas></div>`;
+          }
+          if (d.columns && d.columns.length) {
+            html += `<div class="tbl-wrap"><table><thead><tr>${d.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>` +
+              d.rows.map(rw => `<tr>${rw.map((v, idx) => `<td>${formatCell(v, d.columns[idx])}</td>`).join('')}</tr>`).join('') +
+              `</tbody></table></div>`;
+          }
+          ansEl.innerHTML = html;
+          ansEl.style.display = '';
+          const rerunBtn = ansEl.querySelector('[data-role=rerun]');
+          if (rerunBtn) rerunBtn.addEventListener('click', () => send(question));
+          if (d.chart) {
+            const cvs = ansEl.querySelector('canvas.live-chart');
+            if (cvs) renderChartCanvas(cvs, d.chart);
+          }
+          await refreshDB();
+        } else if (ev === 'error') {
+          badgeEl.textContent = 'Error';
+          badgeEl.className = 'pill err';
+          ansEl.innerHTML = `<div class="card-body" style="color:var(--red);">⚠️ ${esc(d.message)}</div>`;
+          ansEl.style.display = '';
+        }
+      }
+    }
+  } catch (err) {
+    badgeEl.textContent = 'Error';
+    badgeEl.className = 'pill err';
+    ansEl.innerHTML = `<div class="card-body" style="color:var(--red);">⚠️ ${esc(err.message || 'Request failed')}</div>`;
+    ansEl.style.display = '';
+  } finally {
+    sending = false;
+    $('send-btn').disabled = false;
+    $('chat').scrollTop = $('chat').scrollHeight;
+  }
+}
+
+async function openSettings() {
+  $('settings-err').style.display = 'none';
+  $('in-gem').value = '';
+  $('in-groq').value = '';
+  $('in-or').value = '';
+  $('modal').classList.add('show');
+  const r = await apiFetch('/api/settings');
+  const s = await r.json();
+  $('k-gem').textContent = s.gemini_configured ? `(${s.gemini_key_masked})` : '(not set)';
+  $('k-groq').textContent = s.groq_configured ? `(${s.groq_key_masked})` : '(not set)';
+  $('k-or').textContent = s.openrouter_configured ? `(${s.openrouter_key_masked})` : '(not set)';
+  $('in-ollama').value = s.ollama_base_url || 'http://127.0.0.1:11434';
+}
+
+async function saveSettings() {
+  maxOutputTokens = parseInt($('in-max-tok').value, 10) || 2048;
+  $('settings-err').style.display = 'none';
+  const r = await apiFetch('/api/settings', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      primary_model: $('main-model').value, critic_model: $('critic-model').value,
+      critic_enabled: $('critic-on').checked, timezone: $('tz').value,
+      gemini_api_key: $('in-gem').value, groq_api_key: $('in-groq').value,
+      openrouter_api_key: $('in-or').value, ollama_base_url: $('in-ollama').value,
+      max_output_tokens: maxOutputTokens,
+    }),
+  });
+  if (!r.ok) {
+    const d = await r.json().catch(() => ({}));
+    $('settings-err').textContent = d.detail || 'Failed to save settings.';
+    $('settings-err').style.display = 'block';
+    return;
+  }
+  $('modal').classList.remove('show');
+}
+
+async function testAllKeys() {
+  $('test-results').innerHTML = '<div class="test-row">Testing all providers…</div>';
+  const r = await apiFetch('/api/settings/test-all', { method: 'POST' });
+  const d = await r.json();
+  $('test-results').innerHTML = (d.results || []).map(x =>
+    `<div class="test-row"><span>${esc(x.provider)}:${esc(x.model)}</span><span style="color:${x.ok ? 'var(--green)' : 'var(--red)'}">${x.ok ? '✓' : '✕'} ${esc(x.status)} (${x.latency_ms}ms)</span></div>`
+  ).join('');
+}
+
+async function openAdmin() {
+  $('admin-err').style.display = 'none';
+  $('admin-modal').classList.add('show');
+  await refreshAdmin();
+}
+
+async function refreshAdmin() {
+  const [tRes, uRes, aRes] = await Promise.all([
+    apiFetch('/api/telemetry'),
+    apiFetch('/api/users'),
+    apiFetch('/api/audit?limit=40'),
+  ]);
+  const tel = await tRes.json();
+  $('telemetry-box').textContent = `Uptime: ${tel.uptime_seconds}s | Workspaces: ${tel.workspaces.active_workspaces}/${tel.workspaces.max_workspaces} | Queries: ${tel.queries.total} (avg ${tel.queries.avg_exec_ms}ms) | Blocked Leaks: ${tel.blocked_leak_incidents}`;
+  const ud = await uRes.json();
+  const ul = $('users-list');
+  ul.innerHTML = '';
+  for (const u of ud.users || []) {
+    const row = document.createElement('div');
+    row.className = 'test-row';
+    const lbl = document.createElement('span');
+    lbl.textContent = `${u.username} · ${u.role} · ${u.is_active ? 'active' : 'disabled'}`;
+    row.appendChild(lbl);
+    if (currentUser && u.id !== currentUser.id) {
+      const scopeBtn = document.createElement('button');
+      scopeBtn.className = 'btn';
+      scopeBtn.style.cssText = 'padding:2px 7px;font-size:10.5px;';
+      scopeBtn.textContent = 'Scope';
+      scopeBtn.title = 'Row-level access policy (JSON)';
+      scopeBtn.addEventListener('click', async () => {
+        const current = JSON.stringify(u.scope || {}, null, 0);
+        const raw = window.prompt(
+          'Row-level policy JSON, e.g. {"fact_sales_line":{"column":"branch_id","values":[1,2]}}',
+          current
+        );
+        if (raw === null) return;
+        let scope;
+        try { scope = JSON.parse(raw || '{}'); } catch (e) {
+          window.alert('Invalid JSON: ' + e.message);
+          return;
+        }
+        await apiFetch(`/api/users/${encodeURIComponent(u.id)}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope }),
+        });
+        await refreshAdmin();
+      });
+      row.appendChild(scopeBtn);
+      const btn = document.createElement('button');
+      btn.className = 'btn';
+      btn.style.cssText = 'padding:2px 7px;font-size:10.5px;';
+      btn.textContent = u.is_active ? 'Disable' : 'Enable';
+      btn.addEventListener('click', async () => {
+        await apiFetch(`/api/users/${encodeURIComponent(u.id)}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_active: !u.is_active }),
+        });
+        await refreshAdmin();
+      });
+      row.appendChild(btn);
+    }
+    ul.appendChild(row);
+  }
+  const ad = await aRes.json();
+  const al = $('audit-list');
+  al.innerHTML = '';
+  for (const ev of (ad.security_events || []).slice(0, 20)) {
+    const row = document.createElement('div');
+    row.className = 'test-row';
+    row.textContent = `${ev.timestamp} | ${ev.event_type} | ${ev.actor_username || '-'} | ${ev.detail}`;
+    al.appendChild(row);
+  }
+}
+
+async function createUser() {
+  $('admin-err').style.display = 'none';
+  const r = await apiFetch('/api/users', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: $('nu-user').value.trim(),
+      password: $('nu-pass').value,
+      role: $('nu-role').value,
+    }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    $('admin-err').textContent = d.detail || 'Failed to create user.';
+    $('admin-err').style.display = 'block';
+    return;
+  }
+  $('nu-user').value = '';
+  $('nu-pass').value = '';
+  await refreshAdmin();
+}
+
+function formatCell(v, colName) {
+  if (v == null) return '<span style="color:var(--text3)">NULL</span>';
+  if (typeof v === 'number') {
+    const c = (colName || '').toLowerCase();
+    const isId = /(^id$|_id$|year|quarter|month|count|units|qty)/.test(c) && Number.isInteger(v);
+    if (isId) return esc(v.toLocaleString('en-US'));
+    if (!Number.isInteger(v) || /(sales|amt|amount|revenue|price|cost|target|margin|pct|diff|total)/.test(c)) {
+      return esc(v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+    }
+    return esc(v.toLocaleString('en-US'));
+  }
+  return esc(String(v));
+}
+
+function fmtAxis(v) {
+  const a = Math.abs(v);
+  if (a >= 1e9) return (v / 1e9).toFixed(a >= 1e10 ? 0 : 1) + 'B';
+  if (a >= 1e6) return (v / 1e6).toFixed(a >= 1e7 ? 0 : 1) + 'M';
+  if (a >= 1e4) return (v / 1e3).toFixed(0) + 'k';
+  if (a >= 1e3) return (v / 1e3).toFixed(1) + 'k';
+  if (a === 0) return '0';
+  if (a >= 1) return v.toFixed(0);
+  return v.toFixed(2);
+}
+
+function renderChartCanvas(canvas, chart) {
+  const host = canvas.parentElement;
+  const cssW = Math.max(320, ((host && host.clientWidth) ? host.clientWidth : 860) - 24);
+  const cssH = 320;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.style.width = '100%';
+  canvas.style.height = cssH + 'px';
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const W = cssW, H = cssH;
+
+  const series = (chart.series || []).filter(s => s && Array.isArray(s.data) && s.data.length);
+  const labels = chart.labels || [];
+  if (!series.length || !labels.length) return;
+  const allVals = series.flatMap(s => s.data.filter(v => typeof v === 'number' && isFinite(v)));
+  if (!allVals.length) return;
+
+  const isBar = chart.type === 'bar';
+  const isDashed = nm => /(forecast|fitted|predict|trend|lower|upper)/i.test(String(nm || ''));
+  let minV = Math.min(...allVals), maxV = Math.max(...allVals);
+  if (isBar) { minV = Math.min(0, minV); maxV = Math.max(0, maxV); }
+  else if (minV > 0 && minV < (maxV - minV) * 0.6) minV = 0;
+  if (minV === maxV) { minV -= Math.abs(minV || 1) * 0.1; maxV += Math.abs(maxV || 1) * 0.1; }
+  const pad0 = (maxV - minV) * 0.08;
+  minV -= pad0; maxV += pad0;
+  const vSpan = maxV - minV;
+
+  ctx.font = '11px system-ui, sans-serif';
+  const legendRows = series.reduce((rows, s) => {
+    const w = ctx.measureText(String(s.name || '')).width + 38;
+    const last = rows[rows.length - 1];
+    if (last !== undefined && last + w > W - 8) rows.push(0);
+    rows[rows.length - 1] += w;
+    return rows;
+  }, [0]).length;
+
+  const yTickCount = 4;
+  const yLabels = [];
+  for (let g = 0; g <= yTickCount; g++) yLabels.push(fmtAxis(maxV - (vSpan * g) / yTickCount));
+  const padL = Math.max(46, Math.max(...yLabels.map(t => ctx.measureText(t).width)) + 16);
+  const padR = 16, padB = 30, padT = 10 + legendRows * 15;
+  const pw = Math.max(40, W - padL - padR), ph = Math.max(40, H - padT - padB);
+  const n = labels.length;
+  const xAt = i => padL + (n === 1 ? pw / 2 : (pw * i) / (n - 1));
+  const yAt = v => padT + ph * (1 - (v - minV) / vSpan);
+  const colors = ['#3b82f6', '#22c55e', '#f59e0b', '#a855f7', '#ef4444'];
+
+  const fmtLabel = s => {
+    s = String(s);
+    if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(5, 10);
+    return s.length > 12 ? s.slice(0, 11) + '…' : s;
+  };
+  const fmtTipVal = v => {
+    if (typeof v !== 'number' || !isFinite(v)) return '—';
+    return Math.abs(v) >= 1000 ? v.toLocaleString(undefined, { maximumFractionDigits: 2 }) : v.toFixed(2).replace(/\.00$/, '');
+  };
+
+  function draw(hoverIdx) {
+    ctx.clearRect(0, 0, W, H);
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.strokeStyle = '#1f2937'; ctx.lineWidth = 1; ctx.fillStyle = '#8b97a6';
+    yLabels.forEach((txt, g) => {
+      const y = padT + (ph * g) / yTickCount;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+      ctx.textAlign = 'right'; ctx.fillText(txt, padL - 8, y + 4);
+    });
+    ctx.textAlign = 'left';
+    if (minV < 0 && maxV > 0) {
+      ctx.strokeStyle = '#4b5563';
+      ctx.beginPath(); ctx.moveTo(padL, yAt(0)); ctx.lineTo(W - padR, yAt(0)); ctx.stroke();
+    }
+    const step = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(pw / 64))));
+    ctx.fillStyle = '#8b97a6';
+    for (let i = 0; i < n; i += step) {
+      ctx.fillText(fmtLabel(labels[i]), Math.min(W - padR - 34, Math.max(padL - 6, xAt(i) - 18)), H - 10);
+    }
+    const fsi = chart.forecast_start_index;
+    if (typeof fsi === 'number' && fsi > 0 && fsi < n) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(245,158,11,0.5)'; ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(xAt(fsi), padT); ctx.lineTo(xAt(fsi), padT + ph); ctx.stroke();
+      ctx.restore();
+    }
+    const bLo = chart.band_lower || [], bHi = chart.band_upper || [];
+    if (!isBar && bLo.length === n && bHi.length === n) {
+      const idx = [];
+      for (let i = 0; i < n; i++) if (typeof bLo[i] === 'number' && typeof bHi[i] === 'number') idx.push(i);
+      if (idx.length > 1) {
+        ctx.beginPath();
+        ctx.moveTo(xAt(idx[0]), yAt(bHi[idx[0]]));
+        idx.forEach(i => ctx.lineTo(xAt(i), yAt(bHi[i])));
+        for (let k = idx.length - 1; k >= 0; k--) ctx.lineTo(xAt(idx[k]), yAt(bLo[idx[k]]));
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(245,158,11,0.14)';
+        ctx.fill();
+      }
+    }
+    if (hoverIdx >= 0 && hoverIdx < n) {
+      const hx = isBar ? padL + (pw / n) * (hoverIdx + 0.5) : xAt(hoverIdx);
+      const bandW = Math.max(12, pw / Math.max(1, n));
+      ctx.fillStyle = 'rgba(59,130,246,0.08)';
+      ctx.fillRect(Math.max(padL, hx - bandW / 2), padT, Math.min(bandW, W - padR - Math.max(padL, hx - bandW / 2)), ph);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(148,163,184,0.55)';
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, padT + ph); ctx.stroke();
+      ctx.restore();
+    }
+    series.forEach((ser, sIdx) => {
+      const col = colors[sIdx % colors.length];
+      ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 2;
+      if (isBar) {
+        const groupW = pw / n;
+        const bw = Math.max(3, (groupW * 0.7) / series.length);
+        const baseY = yAt(0);
+        ser.data.forEach((v, i) => {
+          if (typeof v !== 'number' || !isFinite(v) || v === 0) return;
+          const x = padL + groupW * i + groupW * 0.15 + sIdx * bw;
+          const y = yAt(v);
+          ctx.fillRect(x, Math.min(y, baseY), Math.max(1, bw - 1), Math.abs(baseY - y));
+        });
+        return;
+      }
+      ctx.setLineDash(isDashed(ser.name) ? [5, 4] : []);
+      ctx.beginPath();
+      let started = false;
+      ser.data.forEach((v, i) => {
+        if (typeof v !== 'number' || !isFinite(v)) { started = false; return; }
+        const x = xAt(i), y = yAt(v);
+        if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (n <= 31) {
+        ser.data.forEach((v, i) => {
+          if (typeof v !== 'number' || !isFinite(v)) return;
+          ctx.beginPath(); ctx.arc(xAt(i), yAt(v), 2.4, 0, Math.PI * 2); ctx.fill();
+        });
+      }
+    });
+    if (hoverIdx >= 0 && hoverIdx < n && !isBar) {
+      series.forEach((ser, sIdx) => {
+        const v = ser.data[hoverIdx];
+        if (typeof v !== 'number' || !isFinite(v)) return;
+        const col = colors[sIdx % colors.length];
+        ctx.beginPath();
+        ctx.arc(xAt(hoverIdx), yAt(v), 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = col; ctx.fill();
+        ctx.lineWidth = 1.5; ctx.strokeStyle = '#0b0f14'; ctx.stroke();
+      });
+    }
+    let row = 0, cx = 0;
+    series.forEach((ser, sIdx) => {
+      const col = colors[sIdx % colors.length];
+      const name = String(ser.name || '');
+      const w = ctx.measureText(name).width + 38;
+      if (cx + w > W - 8 && cx > 0) { cx = 0; row++; }
+      const y = 14 + row * 15;
+      ctx.strokeStyle = col; ctx.lineWidth = 2;
+      ctx.setLineDash(isDashed(name) ? [5, 4] : []);
+      ctx.beginPath(); ctx.moveTo(cx + 2, y - 4); ctx.lineTo(cx + 16, y - 4); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#e6edf3';
+      ctx.fillText(name, cx + 20, y);
+      cx += w + 12;
+    });
+    if (hoverIdx >= 0 && hoverIdx < n) {
+      const hx = isBar ? padL + (pw / n) * (hoverIdx + 0.5) : xAt(hoverIdx);
+      const tipLines = [{ label: `${chart.xKey || chart.x_label || 'Point'}: ${labels[hoverIdx]}`, col: null }];
+      series.forEach((ser, sIdx) => {
+        const v = ser.data[hoverIdx];
+        if (typeof v === 'number' && isFinite(v)) tipLines.push({ label: `${ser.name}: ${fmtTipVal(v)}`, col: colors[sIdx % colors.length] });
+      });
+      if (bLo.length === n && bHi.length === n && typeof bLo[hoverIdx] === 'number' && typeof bHi[hoverIdx] === 'number') {
+        tipLines.push({ label: `95% CI: ${fmtTipVal(bLo[hoverIdx])} – ${fmtTipVal(bHi[hoverIdx])}`, col: '#f59e0b' });
+      }
+      ctx.font = '11px system-ui, sans-serif';
+      const boxW = Math.min(W - 16, Math.max(...tipLines.map(t => ctx.measureText(t.label).width + (t.col ? 26 : 16))));
+      const boxH = 12 + tipLines.length * 16;
+      const tx = (hx + 12 + boxW > W - padR) ? Math.max(padL, hx - 12 - boxW) : Math.min(W - padR - boxW, hx + 12);
+      const ty = Math.max(padT + 4, padT + 8);
+      ctx.fillStyle = 'rgba(13,17,23,0.94)'; ctx.strokeStyle = '#3b82f6'; ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(tx, ty, boxW, boxH, 6); else ctx.rect(tx, ty, boxW, boxH);
+      ctx.fill(); ctx.stroke();
+      tipLines.forEach((ln, idx) => {
+        const ly = ty + 15 + idx * 16;
+        if (ln.col) {
+          ctx.fillStyle = ln.col;
+          ctx.beginPath(); ctx.arc(tx + 11, ly - 4, 3.5, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = '#e6edf3'; ctx.fillText(ln.label, tx + 20, ly);
+        } else {
+          ctx.fillStyle = '#93c5fd'; ctx.fillText(ln.label, tx + 8, ly);
+        }
+      });
+    }
+  }
+  draw(-1);
+  let lastIdx = -1;
+  canvas.style.cursor = 'crosshair';
+  canvas.onmousemove = ev => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+    if (mx < padL || mx > W - padR || my < padT || my > padT + ph) {
+      if (lastIdx !== -1) { lastIdx = -1; draw(-1); }
+      return;
+    }
+    const idx = isBar
+      ? Math.min(n - 1, Math.max(0, Math.floor(((mx - padL) / pw) * n)))
+      : (n === 1 ? 0 : Math.min(n - 1, Math.max(0, Math.round(((mx - padL) / pw) * (n - 1)))));
+    if (idx !== lastIdx) { lastIdx = idx; draw(idx); }
+  };
+  canvas.onmouseleave = () => { if (lastIdx !== -1) { lastIdx = -1; draw(-1); } };
+}
+
+// Bind all static UI event listeners cleanly (zero inline JS)
+$('btn-new-chat').addEventListener('click', newChat);
+$('btn-settings').addEventListener('click', openSettings);
+$('btn-close-settings').addEventListener('click', () => $('modal').classList.remove('show'));
+$('btn-save-settings').addEventListener('click', saveSettings);
+$('btn-test-keys').addEventListener('click', testAllKeys);
+$('btn-admin').addEventListener('click', openAdmin);
+$('btn-close-admin').addEventListener('click', () => $('admin-modal').classList.remove('show'));
+$('btn-create-user').addEventListener('click', createUser);
+$('btn-logout').addEventListener('click', logout);
+$('btn-auth-submit').addEventListener('click', submitAuth);
+$('auth-pass').addEventListener('keydown', ev => { if (ev.key === 'Enter') submitAuth(); });
+$('main-model').addEventListener('change', updateHdr);
+$('exec-mode').addEventListener('change', updateHdr);
+$('tab-db').addEventListener('click', () => switchSideTab('db'));
+$('tab-docs').addEventListener('click', () => switchSideTab('docs'));
+$('tab-stg').addEventListener('click', () => switchSideTab('stg'));
+$('dz').addEventListener('click', () => $('file-in').click());
+$('dz-doc').addEventListener('click', () => $('stg-in').click());
+$('btn-upload-rpt').addEventListener('click', () => $('stg-in').click());
+$('file-in').addEventListener('change', function () { uploadFiles(this.files); this.value = ''; });
+$('stg-in').addEventListener('change', function () { uploadStaging(this.files); this.value = ''; });
+$('btn-clear-stg').addEventListener('click', clearStaging);
+$('btn-run-stg').addEventListener('click', runStagingSQL);
+$('btn-quick-predict').addEventListener('click', () => { $('q').value = 'Predict next 14 days of net_sales into staging.sales_forecast and plot it'; send(); });
+$('insp-close').addEventListener('click', () => $('insp-modal').classList.remove('show'));
+$('insp-more').addEventListener('click', loadMoreInspect);
+$('in-max-tok').addEventListener('input', function () { $('val-max-tok').textContent = this.value; });
+$('send-btn').addEventListener('click', () => send());
+$('q').addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); send(); } });
+
+['dragenter', 'dragover'].forEach(e => $('dz').addEventListener(e, ev => { ev.preventDefault(); $('dz').classList.add('drag'); }));
+['dragleave', 'drop'].forEach(e => $('dz').addEventListener(e, ev => { ev.preventDefault(); $('dz').classList.remove('drag'); }));
+$('dz').addEventListener('drop', ev => { if (ev.dataTransfer.files.length) uploadFiles(ev.dataTransfer.files); });
+['dragenter', 'dragover'].forEach(e => $('q').addEventListener(e, ev => { ev.preventDefault(); $('q').classList.add('drag-over'); }));
+['dragleave', 'drop'].forEach(e => $('q').addEventListener(e, ev => { ev.preventDefault(); $('q').classList.remove('drag-over'); }));
+$('q').addEventListener('drop', ev => {
+  const txt = ev.dataTransfer.getData('text/plain');
+  if (txt && txt.startsWith('@staging.')) {
+    const pos = $('q').selectionStart ?? $('q').value.length;
+    const before = $('q').value.slice(0, pos), after = $('q').value.slice(pos);
+    $('q').value = (before && !before.endsWith(' ') ? before + ' ' : before) + txt + ' ' + after;
+    $('q').focus();
+  }
+});
+
+init();
+</script>
+</body>
+</html>

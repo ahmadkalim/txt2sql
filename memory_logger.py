@@ -1,4 +1,4 @@
-"""Clean per-session conversation memory & JSONL activity logger.
+"""Clean per-session conversation memory, persistent SQLite store & JSONL activity logger.
 Stores ONLY clean (user_prompt, assistant_answer, sql, result_summary, error) turns.
 Prompt history is strictly ZERO-DATA: sanitized user instructions + reference SQL only.
 Never feeds internal critic prompts, retry scratchpads, pasted data blocks, previous
@@ -9,7 +9,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import re
+import sqlite3
+import threading
+from collections import OrderedDict
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -18,9 +22,13 @@ from typing import Any
 LOGS_DIR = Path(__file__).resolve().parent / "logs" / "sessions"
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
+_LOG_LOCK = threading.RLock()
+
 
 def json_safe(obj: Any) -> Any:
     if obj is None or isinstance(obj, (bool, int, float, str)):
+        if isinstance(obj, float) and (obj != obj or obj in (float("inf"), float("-inf"))):
+            return None
         return obj
     if isinstance(obj, (datetime, date)):
         return obj.isoformat()
@@ -131,7 +139,7 @@ def contains_single_data_row(text: str, min_cells: int = 5) -> bool:
 
 
 def scrub_prompt_data(text: str) -> str:
-    """Strip pasted tabular blocks (2+ consecutive data rows) and pasted console/result dumps.
+    """Strip pasted tabular blocks (consecutive or blank-line-separated) and result dumps.
 
     Raw rows must be ingested into `staging.*` locally, never carried into an LLM prompt.
     """
@@ -140,21 +148,34 @@ def scrub_prompt_data(text: str) -> str:
         return ""
     lines = raw.splitlines()
     drop = [False] * len(lines)
+    tabular_indices: list[int] = []
+
     for i, line in enumerate(lines):
-        if _RESULT_DUMP_RE.search(line):
+        if _RESULT_DUMP_RE.search(line) or contains_single_data_row(line):
             drop[i] = True
-    i = 0
-    while i < len(lines):
-        if not drop[i] and is_tabular_data_line(lines[i]):
-            j = i
-            while j < len(lines) and not drop[j] and is_tabular_data_line(lines[j]):
-                j += 1
-            if j - i >= 2:
-                for k in range(i, j):
-                    drop[k] = True
-            i = j
-        else:
-            i += 1
+            continue
+        if is_tabular_data_line(line):
+            tabular_indices.append(i)
+
+    # Drop ALL tabular lines whenever 2+ tabular data lines appear in the prompt
+    # (even if separated by blank lines or commentary), plus 2+ consecutive runs.
+    if len(tabular_indices) >= 2:
+        for i in tabular_indices:
+            drop[i] = True
+    else:
+        i = 0
+        while i < len(lines):
+            if not drop[i] and is_tabular_data_line(lines[i]):
+                j = i
+                while j < len(lines) and not drop[j] and is_tabular_data_line(lines[j]):
+                    j += 1
+                if j - i >= 2:
+                    for k in range(i, j):
+                        drop[k] = True
+                i = j
+            else:
+                i += 1
+
     kept: list[str] = []
     for i, line in enumerate(lines):
         if drop[i]:
@@ -165,33 +186,32 @@ def scrub_prompt_data(text: str) -> str:
 
 
 _QUOTED_VALUE_RE = re.compile(r"'(?:''|[^'])*'")
+_DBL_QUOTED_VALUE_RE = re.compile(r'"(?:""|[^"])*"')
+_DECIMAL_NUMBER_RE = re.compile(r"(?<![\w.])[-+]?\d+\.\d+(?![\w])")
 _LONG_NUMBER_RE = re.compile(r"(?<![\w.])\d{4,}(?:[.,]\d+)?(?![\w])")
+_OP_NUMBER_RE = re.compile(r"([=<>!]+\s*)[-+]?\d+(?:\.\d+)?(?![\w.])")
 
 
 def sanitize_error_text(text: str, max_len: int = 400) -> str:
-    """Strip cell values from engine error text before it is echoed to any LLM.
+    """Strip cell values and identifiers from engine error text before echoing to any LLM.
 
     DuckDB errors can quote the value that failed (e.g. "Could not convert string
-    'ACME CORP' to INT64"), which would otherwise leak data through the SQL-retry
-    prompt. Column/type names and the error class survive so the model can still fix
-    the query.
+    'ACME CORP' to INT64" or 'Referenced column "CONFIDENTIAL" not found'), which would
+    otherwise leak data through the SQL-retry prompt. Type names (e.g. INT32) and the
+    error class survive so the model can still fix the query.
     """
     clean = str(text or "")
     clean = _QUOTED_VALUE_RE.sub("'<value redacted>'", clean)
+    clean = _DBL_QUOTED_VALUE_RE.sub('"<identifier redacted>"', clean)
+    clean = _OP_NUMBER_RE.sub(r"\1<number redacted>", clean)
+    clean = _DECIMAL_NUMBER_RE.sub("<number redacted>", clean)
     clean = _LONG_NUMBER_RE.sub("<number redacted>", clean)
     clean = re.sub(r"\s+", " ", clean).strip()
     return clean[:max_len]
 
 
 EGRESS_LOG = LOGS_DIR.parent / "egress.jsonl"
-
-# Security incident trail: one record per payload the Zero-Data firewall refused to send.
-# Separate from the fingerprint log so a leak attempt is never lost among normal calls.
 LEAK_INCIDENTS_LOG = LOGS_DIR.parent / "leak_incidents.jsonl"
-
-# Full request/response transcript (one JSONL per local day). Separate from the
-# content-free egress fingerprint log: this folder exists so a human can audit
-# exactly what every cloud/local LLM received and returned.
 LLM_IO_DIR = LOGS_DIR.parent / "llm_io"
 LLM_IO_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -201,7 +221,7 @@ _SECRET_PATTERNS = (
     (re.compile(r"\bgsk_[0-9A-Za-z]{16,}"), "<redacted-groq-key>"),
     (re.compile(r"\bsk-or-v1-[0-9A-Za-z]{16,}"), "<redacted-openrouter-key>"),
     (re.compile(r"\bsk-[0-9A-Za-z_\-]{16,}"), "<redacted-api-key>"),
-    (re.compile(r"(?i)\b(api[_\- ]?key|authorization|bearer)\b\s*[:=]\s*\S+"), "<redacted-credential>"),
+    (re.compile(r"(?i)\b(api[_\- ]?key|authorization|bearer|x-goog-api-key)\b\s*[:=]\s*\S+"), "<redacted-credential>"),
 )
 
 
@@ -224,14 +244,7 @@ def log_egress_event(
     verdict: str = "clean",
     detectors: list[str] | None = None,
 ) -> None:
-    """Append a DATA-FREE fingerprint of an outbound LLM payload (audit trail).
-
-    Only provider/model names, lengths, a truncated SHA-256 and leak-detector verdicts are
-    written; the payload text itself is never stored, so this log is safe to inspect.
-    `purpose` (chat / critic / health) lets an auditor attribute each call without
-    matching timestamps against the transcript log by hand; `verdict`/`detectors` are the
-    pre-flight classifier's result for this exact payload.
-    """
+    """Append a DATA-FREE fingerprint of an outbound LLM payload (thread-safe audit trail)."""
     payload = f"{system or ''}\n{user or ''}"
     record = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -250,8 +263,10 @@ def log_egress_event(
         "leak_detectors": sorted(detectors or []),
     }
     try:
-        with EGRESS_LOG.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with _LOG_LOCK:
+            EGRESS_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with EGRESS_LOG.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -265,12 +280,7 @@ def log_leak_incident(
     system: str = "",
     user: str = "",
 ) -> None:
-    """Record a blocked data-leak attempt (payload never left the machine).
-
-    `logs/leak_incidents.jsonl` answers "what was caught, when, for which provider, and by
-    which detector". Samples are already value-masked by `leak_guard.mask_snippet()`, so the
-    incident shows the *shape* of the leak (e.g. `<v>` / `<n>` placeholders) and no cell value.
-    """
+    """Record a blocked data-leak attempt (payload never left the machine)."""
     findings = list(classification.get("findings") or [])[:6]
     payload = f"{system or ''}\n{user or ''}"
     record = {
@@ -301,8 +311,10 @@ def log_leak_incident(
         "note": "Payload was not transmitted. Samples are shape-only; cell values are masked.",
     }
     try:
-        with LEAK_INCIDENTS_LOG.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with _LOG_LOCK:
+            LEAK_INCIDENTS_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with LEAK_INCIDENTS_LOG.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -322,13 +334,14 @@ def log_llm_exchange(
     latency_ms: float | None = None,
     purpose: str = "chat",
 ) -> Path | None:
-    """Persist the FULL text sent to an LLM and the FULL text received back.
+    """Persist an LLM exchange (thread-safe).
 
-    One JSONL file per day under `logs/llm_io/`, one record per provider call. Credentials
-    are redacted; everything else is stored verbatim so the privacy firewall can be audited
-    line by line (system prompt + user prompt + response).
+    Prompt/response text is only written when ``AUDIT_STORE_PROMPTS=1``; the default
+    stores lengths and SHA-256 digests, which keeps troubleshooting and forensics
+    possible without retaining business content at rest.
     """
     now = datetime.now()
+    store_prompts = os.environ.get("AUDIT_STORE_PROMPTS", "0").strip() in ("1", "true", "yes")
     record = {
         "timestamp": now.isoformat(timespec="seconds"),
         "purpose": purpose,
@@ -341,59 +354,208 @@ def log_llm_exchange(
         "system_chars": len(system or ""),
         "user_chars": len(user or ""),
         "response_chars": len(response or ""),
-        "system_prompt": _redact_secrets(system),
-        "user_prompt": _redact_secrets(user),
-        "response_text": _redact_secrets(response),
-        "reasoning_text": _redact_secrets(reasoning),
+        "prompts_stored": store_prompts,
+        "system_sha256": hashlib.sha256((system or "").encode("utf-8", "replace")).hexdigest()[:32],
+        "user_sha256": hashlib.sha256((user or "").encode("utf-8", "replace")).hexdigest()[:32],
+        "response_sha256": hashlib.sha256((response or "").encode("utf-8", "replace")).hexdigest()[:32],
         "error": _redact_secrets(error),
     }
+    if store_prompts:
+        record.update(
+            {
+                "system_prompt": _redact_secrets(system),
+                "user_prompt": _redact_secrets(user),
+                "response_text": _redact_secrets(response),
+                "reasoning_text": _redact_secrets(reasoning),
+            }
+        )
     path = LLM_IO_DIR / f"llm_io_{now.strftime('%Y-%m-%d')}.jsonl"
     try:
-        with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with _LOG_LOCK:
+            LLM_IO_DIR.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
         return path
     except OSError:
         return None
 
 
 class SessionStore:
-    def __init__(self, max_turns_in_prompt: int = 8) -> None:
+    """Thread-safe, SQLite-backed session history with bounded LRU RAM cache.
+
+    Supports multi-user scoping (`user_id` prefixing) while preserving simple `session_id`
+    APIs for direct unit tests. Derives its SQLite path from `LOGS_DIR.parent` so tests
+    patching `memory_logger.LOGS_DIR` never touch production state.
+    """
+
+    def __init__(self, max_turns_in_prompt: int = 8, max_cached_sessions: int = 256) -> None:
         self.max_turns = max_turns_in_prompt
-        self._history: dict[str, list[dict[str, Any]]] = {}
+        self.max_cached_sessions = max_cached_sessions
+        self._lock = threading.RLock()
+        self._history: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
         self._counters: dict[str, int] = {}
+        self._init_dbs: set[str] = set()
 
-    def next_turn_index(self, session_id: str) -> int:
-        idx = self._counters.get(session_id, 0) + 1
-        self._counters[session_id] = idx
-        return idx
+    def _db_path(self) -> Path:
+        return LOGS_DIR.parent / "console_state.db"
 
-    def get_history(self, session_id: str) -> list[dict[str, Any]]:
-        return list(self._history.get(session_id, []))
+    def _connect(self) -> sqlite3.Connection:
+        db_path = self._db_path()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(db_path), timeout=10.0)
+        key = str(db_path)
+        if key not in self._init_dbs:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_counters (
+                    session_key TEXT PRIMARY KEY,
+                    last_turn INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_key TEXT NOT NULL,
+                    turn_index INTEGER NOT NULL,
+                    mode TEXT NOT NULL,
+                    executed_model TEXT NOT NULL,
+                    user_prompt TEXT NOT NULL,
+                    assistant_answer TEXT NOT NULL,
+                    sql TEXT NOT NULL,
+                    result_summary TEXT NOT NULL,
+                    error TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_turns_key_idx ON session_turns(session_key, turn_index)"
+            )
+            con.commit()
+            self._init_dbs.add(key)
+        return con
 
-    def clear(self, session_id: str) -> None:
-        self._history.pop(session_id, None)
-        self._counters.pop(session_id, None)
+    @staticmethod
+    def _scope_key(session_id: str, user_id: str | None = None) -> str:
+        sid = session_id or "default"
+        if user_id and not sid.startswith(f"{user_id}::"):
+            return f"{user_id}::{sid}"
+        return sid
 
-    def format_prompt_history(self, session_id: str) -> str:
+    def _evict_if_needed(self) -> None:
+        while len(self._history) > self.max_cached_sessions:
+            old_key, _ = self._history.popitem(last=False)
+            self._counters.pop(old_key, None)
+
+    def _load_turns_locked(self, skey: str) -> list[dict[str, Any]]:
+        if skey in self._history:
+            self._history.move_to_end(skey)
+            return self._history[skey]
+        try:
+            con = self._connect()
+            try:
+                rows = con.execute(
+                    "SELECT turn_index, mode, executed_model, user_prompt, assistant_answer, sql, result_summary, error "
+                    "FROM session_turns WHERE session_key = ? ORDER BY turn_index DESC LIMIT ?",
+                    (skey, self.max_turns),
+                ).fetchall()
+                cnt_row = con.execute(
+                    "SELECT last_turn FROM session_counters WHERE session_key = ?",
+                    (skey,),
+                ).fetchone()
+            finally:
+                con.close()
+            turns = [
+                {
+                    "turn_index": r[0],
+                    "mode": r[1],
+                    "executed_model": r[2],
+                    "user_prompt": r[3],
+                    "assistant_answer": r[4],
+                    "sql": r[5],
+                    "result_summary": r[6],
+                    "error": r[7],
+                }
+                for r in reversed(rows)
+            ]
+            self._history[skey] = turns
+            if cnt_row:
+                self._counters[skey] = int(cnt_row[0])
+            self._evict_if_needed()
+            return turns
+        except sqlite3.Error:
+            return self._history.setdefault(skey, [])
+
+    def next_turn_index(self, session_id: str, user_id: str | None = None) -> int:
+        skey = self._scope_key(session_id, user_id)
+        with self._lock:
+            now_iso = datetime.now().isoformat(timespec="seconds")
+            idx = self._counters.get(skey)
+            try:
+                con = self._connect()
+                try:
+                    row = con.execute(
+                        "SELECT last_turn FROM session_counters WHERE session_key = ?", (skey,)
+                    ).fetchone()
+                    cur = int(row[0]) if row else (idx or 0)
+                    nxt = cur + 1
+                    con.execute(
+                        "INSERT INTO session_counters (session_key, last_turn, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(session_key) DO UPDATE SET last_turn = excluded.last_turn, updated_at = excluded.updated_at",
+                        (skey, nxt, now_iso),
+                    )
+                    con.commit()
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                nxt = (idx or 0) + 1
+            self._counters[skey] = nxt
+            return nxt
+
+    def get_history(self, session_id: str, user_id: str | None = None) -> list[dict[str, Any]]:
+        skey = self._scope_key(session_id, user_id)
+        with self._lock:
+            return list(self._load_turns_locked(skey))
+
+    def clear(self, session_id: str, user_id: str | None = None) -> None:
+        skey = self._scope_key(session_id, user_id)
+        with self._lock:
+            self._history.pop(skey, None)
+            self._counters.pop(skey, None)
+            try:
+                con = self._connect()
+                try:
+                    con.execute("DELETE FROM session_turns WHERE session_key = ?", (skey,))
+                    con.execute("DELETE FROM session_counters WHERE session_key = ?", (skey,))
+                    con.commit()
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                pass
+
+    def format_prompt_history(self, session_id: str, user_id: str | None = None) -> str:
         """ZERO-DATA history: only sanitized user instructions + reference SQL.
 
         `assistant_answer`, `result_summary`, row counts, and result cell values are NEVER
         included, so no cloud LLM can ever read prior data from conversation memory.
         """
-        turns = self._history.get(session_id, [])[-self.max_turns:]
+        turns = self.get_history(session_id, user_id=user_id)[-self.max_turns:]
         if not turns:
             return ""
         lines = [
             "CONVERSATIONAL CONTEXT ONLY (sanitized user instructions and reference SQL only — "
             "NEVER contains prior answers, row counts, result cells, or data values; ALWAYS run a "
-            "fresh SQL query against the live DB instead of trusting earlier turns):"
+            "fresh SQL query against the live DB instead of trusting earlier turns, even when the user repeats an earlier question):"
         ]
         for i, t in enumerate(turns, start=1):
             user_prompt = scrub_prompt_data(str(t.get("user_prompt", "")))
             if user_prompt:
                 lines.append(f"Turn {i} User: {user_prompt}")
-            # Generated ML/forecast view SQL is a staging read, not a user query: it adds
-            # hundreds of tokens and carries date literals, so it is never replayed.
             if str(t.get("executed_model") or "") in ("ds_pipeline_ols", "ds_trend_summary"):
                 continue
             sql = str(t.get("sql") or "").strip()
@@ -416,41 +578,82 @@ class SessionStore:
         result_summary: str = "",
         error: str = "",
         thinking_steps: list[str] | None = None,
+        user_id: str | None = None,
     ) -> Path:
-        turns = self._history.setdefault(session_id, [])
+        skey = self._scope_key(session_id, user_id)
+        clean_user = scrub_prompt_data(user_prompt)
+        now_iso = datetime.now().isoformat(timespec="seconds")
         clean_entry = json_safe({
             "turn_index": turn_index,
-            # Metadata (not data): lets follow-ups detect that the previous turn ran the
-            # ML forecast, so "next two months" re-runs the model instead of the SQL LLM.
             "mode": mode,
             "executed_model": executed_model,
-            "user_prompt": scrub_prompt_data(user_prompt),
+            "user_prompt": clean_user,
             "assistant_answer": assistant_answer,
             "sql": sql,
             "result_summary": result_summary,
             "error": error,
         })
-        turns.append(clean_entry)
-        if len(turns) > self.max_turns:
-            del turns[:-self.max_turns]
+        with self._lock:
+            turns = self._load_turns_locked(skey)
+            turns.append(clean_entry)
+            if len(turns) > self.max_turns:
+                del turns[:-self.max_turns]
+            self._history[skey] = turns
+            self._history.move_to_end(skey)
+            self._evict_if_needed()
 
-        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", session_id or "default") or "default"
-        log_path = LOGS_DIR / f"session_{safe_id}.jsonl"
-        log_record = json_safe({
-            "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "session_id": session_id,
-            "turn_index": turn_index,
-            "mode": mode,
-            "executed_provider": executed_provider,
-            "executed_model": executed_model,
-            "fallback_reason": fallback_reason,
-            "user_prompt": user_prompt,
-            "assistant_answer": assistant_answer,
-            "sql": sql,
-            "result_summary": result_summary,
-            "error": error,
-            "thinking_steps": thinking_steps or [],
-        })
-        with log_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(log_record, ensure_ascii=False) + "\n")
-        return log_path
+            try:
+                con = self._connect()
+                try:
+                    con.execute(
+                        "INSERT INTO session_turns "
+                        "(session_key, turn_index, mode, executed_model, user_prompt, assistant_answer, sql, result_summary, error, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            skey,
+                            int(turn_index),
+                            str(mode),
+                            str(executed_model),
+                            str(clean_user),
+                            str(assistant_answer),
+                            str(sql),
+                            str(result_summary),
+                            str(error),
+                            now_iso,
+                        ),
+                    )
+                    con.commit()
+                finally:
+                    con.close()
+            except sqlite3.Error:
+                pass
+
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", skey or "default") or "default"
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            log_path = LOGS_DIR / f"session_{safe_id}.jsonl"
+            log_record = json_safe({
+                "timestamp": now_iso,
+                "session_id": session_id,
+                "user_id": user_id or "anonymous",
+                "turn_index": turn_index,
+                "mode": mode,
+                "executed_provider": executed_provider,
+                "executed_model": executed_model,
+                "fallback_reason": fallback_reason,
+                # Scrubbed prompt only: pasted rows are never written to disk.
+                "user_prompt": clean_user,
+                "user_prompt_sha256": hashlib.sha256(
+                    str(user_prompt or "").encode("utf-8", "replace")
+                ).hexdigest()[:32],
+                "assistant_answer": assistant_answer,
+                "sql": sql,
+                "result_summary": result_summary,
+                "error": error,
+                "thinking_steps": thinking_steps or [],
+            })
+            try:
+                with log_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(log_record, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
+            return log_path

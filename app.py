@@ -1,29 +1,34 @@
-"""SQL & Analytics Assistant Console v2 — Clean FastAPI Backend."""
+"""SQL & Analytics Assistant Console v2 — Enterprise FastAPI Backend."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import logging
+import os
 import re
+import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+import sqlglot
+from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlglot import exp
 
-from db_engine import FORBIDDEN_KW, MultiDBEngine, RETAIL_OWNERSHIP, SUPPORTED_EXTS, strip_ansi, temporal_ground_truth
-from memory_logger import SessionStore, json_safe, sanitize_error_text, scrub_prompt_data
-from providers import (
-    CATALOG_MODELS,
-    generate_with_failover,
-    get_public_settings,
-    load_settings,
-    parse_spec,
-    save_settings,
-    test_all_providers,
-)
+import auth
+import memory_logger
+import observability
+import rls
+import sso
+import state_store
+from db_engine import MultiDBEngine, SUPPORTED_EXTS, WorkspacePool, strip_ansi, temporal_ground_truth
 from ds_pipeline import (
     answer_trend_question,
     build_chart_from_results,
@@ -32,6 +37,17 @@ from ds_pipeline import (
     is_growth_question,
     run_ds_pipeline,
     wants_chart,
+)
+from memory_logger import SessionStore, json_safe, sanitize_error_text, scrub_prompt_data
+from providers import (
+    CATALOG_MODELS,
+    generate_with_failover,
+    get_cooldowns_snapshot,
+    get_public_settings,
+    load_settings,
+    parse_spec,
+    save_settings,
+    test_all_providers,
 )
 from result_interpreter import interpret_results
 from staging_reconciler import (
@@ -48,25 +64,215 @@ UPLOADS_DIR = BASE_DIR / "uploads"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="SQL & Analytics Console v2")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
+MAX_QUESTION_CHARS = int(os.environ.get("MAX_QUESTION_CHARS", "32000"))
+_STARTED_AT = time.monotonic()
+
+observability.configure_logging()
+logger = logging.getLogger("app")
+
+# Tables non-admin roles may never read (comma-separated env override).
+_RESTRICTED_TABLES = {
+    t.strip().lower()
+    for t in os.environ.get("RESTRICTED_TABLES", "").split(",")
+    if t.strip()
+}
+_CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_CSRF_EXEMPT = {"/api/auth/login", "/api/auth/bootstrap", "/api/auth/sso/callback"}
+
+_ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("ALLOWED_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000").split(",")
+    if o.strip()
+]
+
+app = FastAPI(title="SQL & Analytics Console v2 — Enterprise")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
+# Multi-user isolated workspaces + backward-compatible single db_engine reference for direct unit tests
+workspaces = WorkspacePool(max_workspaces=256)
 db_engine = MultiDBEngine()
-sessions = SessionStore(max_turns_in_prompt=8)
-_LAST_RECONCILE_FP: dict[str, str] = {}
+_DEFAULT_ENGINE_REF = db_engine
+sessions = SessionStore(max_turns_in_prompt=8, max_cached_sessions=256)
+rate_limiter = auth.SlidingWindowRateLimiter()
+_LAST_RECONCILE_FP: dict[tuple[str, str, str], dict[str, str]] = {}
+
+_METRICS_LOCK = threading.Lock()
+_TELEMETRY = {"total_queries": 0, "failed_queries": 0, "total_exec_ms": 0.0}
 
 
-@app.on_event("startup")
-async def startup_load() -> None:
+def _apply_access_policy(eng: MultiDBEngine, user: dict[str, Any] | None) -> MultiDBEngine:
+    """Push the caller's row scope and restricted-table rules into the engine."""
+    if not isinstance(user, dict):
+        eng.set_access_policy(allow_restricted=True)
+        return eng
+    is_admin = user.get("role") == "admin"
+    eng.set_access_policy(
+        row_policies=rls.normalize_policies(user.get("scope") or {}),
+        denied_tables=set() if is_admin else _RESTRICTED_TABLES,
+        allow_restricted=is_admin,
+    )
+    return eng
+
+
+def _resolve_engine(user: dict[str, Any] | None = None) -> MultiDBEngine:
+    """Return per-user isolated workspace in multi-user HTTP mode, or `db_engine` when patched/direct."""
+    if db_engine is not _DEFAULT_ENGINE_REF or user is None:
+        return _apply_access_policy(db_engine, user)
+    return _apply_access_policy(workspaces.get_workspace(str(user["id"])), user)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
     load_settings()
-    for cand in [BASE_DIR.parent / "data" / "retail_s1.duckdb", BASE_DIR / "data" / "retail_s1.duckdb"]:
+    auth.ensure_env_admin()
+    purged = observability.purge_expired_logs()
+    if purged:
+        logger.info("purged expired log files", extra={"event": "log_retention", "rows": purged})
+    default_db_env = os.environ.get("DEFAULT_DB_PATH", "").strip()
+    cands = [Path(default_db_env)] if default_db_env else []
+    cands.extend([BASE_DIR.parent / "data" / "retail_s1.duckdb", BASE_DIR / "data" / "retail_s1.duckdb"])
+    for cand in cands:
         if cand.exists():
             try:
+                workspaces.attach_shared_file(cand)
                 db_engine.attach_file(cand)
             except Exception:
-                pass
+                logger.exception("failed to attach default database", extra={"path": str(cand)})
             break
+    yield
+
+
+app.router.lifespan_context = lifespan
+
+
+def _origin_allowed(request: Request, origin: str) -> bool:
+    """Same-origin check for cookie-authenticated mutations (CSRF defence)."""
+    parsed = urlparse(origin or "")
+    if not parsed.netloc:
+        return True
+    allowed = {urlparse(o).netloc for o in _ALLOWED_ORIGINS if urlparse(o).netloc}
+    allowed.add(request.headers.get("host", ""))
+    return parsed.netloc in allowed
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    request_id = (request.headers.get("x-request-id") or "")[:64] or os.urandom(8).hex()
+    token = observability.request_id_ctx.set(request_id)
+    started = time.perf_counter()
+    try:
+        cookie_auth = not (
+            request.headers.get("authorization") or request.headers.get("x-api-key")
+        )
+        if (
+            cookie_auth
+            and request.method.upper() in _CSRF_METHODS
+            and request.url.path not in _CSRF_EXEMPT
+        ):
+            origin = request.headers.get("origin") or request.headers.get("referer") or ""
+            if origin and not _origin_allowed(request, origin):
+                auth.record_audit(
+                    "csrf_blocked", ip_address=_client_ip(request),
+                    detail=f"{request.method} {request.url.path} origin={origin[:120]}", ok=False,
+                )
+                return JSONResponse({"detail": "Cross-origin request blocked."}, status_code=403)
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception("unhandled request error", extra={"method": request.method, "path": request.url.path})
+            return JSONResponse({"detail": "Internal server error"}, status_code=500)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Request-ID"] = request_id
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+        )
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        logger.info(
+            "http_request",
+            extra={
+                "method": request.method,
+                "path": request.url.path,
+                "status": response.status_code,
+                "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+            },
+        )
+        return response
+    finally:
+        observability.request_id_ctx.reset(token)
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    return fwd or (request.client.host if request.client else "unknown")
+
+
+def _extract_auth_token(request: Request) -> tuple[str | None, str | None]:
+    auth_hdr = request.headers.get("authorization", "")
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr[7:].strip()
+        if tok.startswith("sc_"):
+            return None, tok
+        return tok, None
+    api_key = request.headers.get("x-api-key", "").strip()
+    if api_key:
+        return None, api_key
+    cookie_tok = request.cookies.get(auth.SESSION_COOKIE_NAME)
+    if cookie_tok:
+        return cookie_tok, None
+    return None, None
+
+
+_PASSWORD_CHANGE_PATHS = {
+    "/api/auth/status",
+    "/api/auth/password",
+    "/api/auth/logout",
+    "/api/auth/mfa/enroll",
+    "/api/auth/mfa/activate",
+}
+
+
+async def get_current_user(request: Request) -> dict[str, Any]:
+    tok, api_key = _extract_auth_token(request)
+    user = auth.verify_api_key(api_key) if api_key else (auth.verify_token(tok) if tok else None)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if user.get("must_change_password") and request.url.path not in _PASSWORD_CHANGE_PATHS:
+        raise HTTPException(
+            status_code=403,
+            detail="Password change required before using the console.",
+            headers={"X-Password-Change-Required": "1"},
+        )
+    return user
+
+
+def require_roles(*roles: str):
+    async def _dep(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+        if user.get("role") not in roles:
+            raise HTTPException(status_code=403, detail=f"Role '{user.get('role')}' lacks permission for this action.")
+        return user
+    return _dep
+
+
+def _enforce_rate_limit(key: str, limit: int, window_seconds: int = 60) -> None:
+    ok, retry_after = rate_limiter.check(key, limit=limit, window_seconds=window_seconds)
+    if not ok:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded. Try again in {retry_after}s.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 def sse(event: str, data: Any) -> str:
@@ -95,19 +301,46 @@ def _parse_json_response(raw: str) -> dict[str, Any]:
                 return obj
         except Exception:
             pass
-    # Handle truncated JSON cleanly without ever dumping raw JSON into chat_response
+    # Scan balanced JSON objects in case prose wrapped extra braces
+    for i, ch in enumerate(cleaned):
+        if ch == "{":
+            depth = 0
+            in_s = False
+            esc_c = False
+            for j in range(i, len(cleaned)):
+                cj = cleaned[j]
+                if in_s:
+                    if esc_c:
+                        esc_c = False
+                    elif cj == "\\":
+                        esc_c = True
+                    elif cj == '"':
+                        in_s = False
+                elif cj == '"':
+                    in_s = True
+                elif cj == "{":
+                    depth += 1
+                elif cj == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            obj = json.loads(cleaned[i : j + 1])
+                            if isinstance(obj, dict) and ("mode" in obj or "sql" in obj or "chat_response" in obj):
+                                return obj
+                        except Exception:
+                            pass
+                        break
     if '"chat_response"' in cleaned or '"mode"' in cleaned:
         mode = _extract_json_str_field(cleaned, "mode").upper() or "CHAT_ONLY"
         chat_resp = _extract_json_str_field(cleaned, "chat_response")
         sql_val = _extract_json_str_field(cleaned, "sql")
-        if mode not in ("CHAT_ONLY", "HYBRID"):
+        if mode not in ("CHAT_ONLY", "HYBRID", "SQL_ONLY"):
             mode = "HYBRID" if sql_val else "CHAT_ONLY"
         return {
             "mode": mode,
-            "chat_response": chat_resp or "Response was partially truncated; please increase Max Output Tokens in Settings.",
+            "chat_response": chat_resp or ("" if mode == "SQL_ONLY" else "Response was partially truncated; please increase Max Output Tokens in Settings."),
             "sql": sql_val,
         }
-    # Only treat raw text as SQL if fenced or starts with SELECT / WITH <cte> AS
     fence = re.search(r"```sql\s*(.*?)```", raw, flags=re.DOTALL | re.IGNORECASE)
     if fence:
         return {"mode": "HYBRID", "chat_response": "Here is the query result.", "sql": fence.group(1).strip()}
@@ -133,9 +366,17 @@ SCHEMA_ONLY_BLINDFOLD = (
 )
 
 
-def _build_system_prompt(tz_name: str, session_id: str, execution_mode: str = "auto") -> str:
+def _build_system_prompt(
+    tz_name: str,
+    session_id: str,
+    execution_mode: str = "auto",
+    *,
+    engine: MultiDBEngine | None = None,
+    user_id: str | None = None,
+) -> str:
+    eng = engine or db_engine
     cal = temporal_ground_truth(tz_name)
-    hist = sessions.format_prompt_history(session_id)
+    hist = sessions.format_prompt_history(session_id, user_id=user_id)
     if execution_mode == "chat_only":
         return (
             SCHEMA_ONLY_BLINDFOLD
@@ -146,10 +387,10 @@ def _build_system_prompt(tz_name: str, session_id: str, execution_mode: str = "a
             f"{cal}\n\n{hist}"
         )
 
-    ddl = db_engine.schema_ddl()
-    tables_meta = db_engine.live_data_range()
-    staging_meta = db_engine.staging_schema_metadata()
-    ownership = RETAIL_OWNERSHIP if "fact_sales_line" in db_engine.schema else ""
+    ddl = eng.schema_ddl()
+    tables_meta = eng.live_data_range()
+    staging_meta = eng.staging_schema_metadata()
+    ownership = eng.describe_schema_context()
     mode_rule = {
         "hybrid": "Execution Mode is **HYBRID**: You MUST return mode='HYBRID' with a valid DuckDB SELECT query in 'sql' and a concise plain-English explanation in 'chat_response'.",
         "sql_only": "Execution Mode is **SQL_ONLY**: Return mode='SQL_ONLY', chat_response='', and a valid DuckDB SELECT query in 'sql' (minimal tokens, no prose).",
@@ -159,9 +400,26 @@ def _build_system_prompt(tz_name: str, session_id: str, execution_mode: str = "a
     )
     tbl_count_rule = (
         "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_catalog = 'prod' AND table_schema = 'main' AND table_type = 'BASE TABLE'"
-        if db_engine._has_prod
+        if eng._has_prod
         else "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = 'main'"
     )
+
+    domain_rules = (
+        "7. Never confuse dim_branch.store_tier ('Flagship','Standard','Express') with dim_branch.region ('North','South','East','West','Central').\n"
+        "8. DATE FILTERING: You do NOT receive live date bounds, min/max dates, or available fiscal quarters. Only add date/fiscal-quarter filters when the user explicitly requests them, or when they are relative to Live Temporal Ground Truth (e.g. 'yesterday', 'last Monday').\n"
+        "9. `prod` and `main` are STRICTLY READ-ONLY (never INSERT/UPDATE/DELETE/DROP/ALTER/CREATE on `prod` or `main`). Full mutable TABLE DDL/DML (`CREATE TABLE staging.X AS SELECT ...`, `INSERT`, `UPDATE`, `DELETE`, `ALTER TABLE`, `DROP TABLE`) IS allowed ONLY inside `staging.<table_name>`.\n"
+        "10. COUNT TRUTHFULNESS & LIMIT N: When the user asks for N items (e.g. '3 missing dates', 'top 3 mismatches'), use LIMIT N (and COUNT(*) OVER () AS total_matches when helpful), and NEVER claim N rows were found if fewer rows exist.\n"
+        "11. MONTH/PERIOD COMPARISON & CHARTING: When comparing two months or periods (e.g. 'compare June and July', 'June vs July', 'plot separate lines for June and July with difference'), NEVER return 1 summary row by year and NEVER join on full sale_date. ALWAYS align on EXTRACT(DAY FROM sale_date) AS day_of_month (1..31) with separate columns per month + difference.\n"
+        "12. RECALCULATION & ANTI-REPEAT: If the user asks a NEW question, never reuse old SQL. If the user asks the SAME data question again, ALWAYS return a valid SQL query so DuckDB recalculates live results freshly (never return CHAT_ONLY saying you already answered).\n"
+        "13. STOCKOUT RISK & RECENT VELOCITY: For stockout risk / days-of-supply questions, ALWAYS filter `fact_inventory_daily` at the latest `snapshot_date` to `stock_on_hand > 0`, compute `avg_daily_sales` over the last 14 days anchored on the latest `sale_date` in `fact_sales_line`, compute `ROUND(stock_on_hand / NULLIF(avg_daily_sales, 0), 1) AS estimated_days_remaining`, and `ORDER BY estimated_days_remaining ASC` where `avg_daily_sales > 0`.\n\n"
+        if eng.has_retail_schema()
+        else
+        "7. DATE FILTERING: You do NOT receive live date bounds or min/max dates. Only add date filters when the user explicitly requests them or relative to Live Temporal Ground Truth.\n"
+        "8. `prod` and `main` are STRICTLY READ-ONLY. Mutable TABLE DDL/DML (`CREATE TABLE staging.X AS SELECT ...`, `INSERT`, `UPDATE`, `DELETE`) IS allowed ONLY inside `staging.<table_name>`.\n"
+        "9. COUNT TRUTHFULNESS & LIMIT N: Respect requested limits with LIMIT N and use NULLIF(denom, 0) for all ratios.\n"
+        "10. RECALCULATION & ANTI-REPEAT: If the user asks a NEW question, write appropriate SQL for that new question. If the user asks the SAME data question again, ALWAYS output a valid SQL query so DuckDB recalculates live results freshly.\n\n"
+    )
+
     return (
         SCHEMA_ONLY_BLINDFOLD
         + "You are a **Power BI, DBMS, and SQL Analytics Assistant** working over an isolated DuckDB staging workspace (`staging.*`) with production attached read-only (`prod.*` / views in `main`).\n"
@@ -169,15 +427,12 @@ def _build_system_prompt(tz_name: str, session_id: str, execution_mode: str = "a
         '{"mode": "CHAT_ONLY" | "HYBRID" | "SQL_ONLY", "chat_response": "clear plain-English answer/explanation/caveats", "sql": "single read-only DuckDB SELECT query or empty string"}\n\n'
         "Rules:\n"
         f"{mode_rule}\n"
-        f"2. GENERATE SQL FOR EVERY DATA QUESTION: For ANY question about table counts, schemas, row counts, sales/metrics, OR follow-up challenges ('are you sure?', 'check again', 'verify'), generate SQL that runs against live DuckDB. For table count questions, use: `{tbl_count_rule}`. You never receive the resulting rows, counts, or values — they render in the UI. NEVER repeat earlier chat text as fact.\n"
+        f"2. GENERATE SQL FOR EVERY DATA QUESTION: For ANY question about table counts, schemas, row counts, metrics, OR follow-up challenges ('are you sure?', 'check again', 'verify'), generate SQL that runs against live DuckDB. For table count questions, use: `{tbl_count_rule}`. NEVER repeat earlier chat text as fact.\n"
         "3. Never write placeholder variables like `$X`, `$Y`, or `$Z` in `chat_response`; describe what the query computes and let the results table show exact numbers.\n"
         "4. Metadata queries against `information_schema.tables`, `information_schema.columns`, or `duckdb_tables()` are ALLOWED.\n"
         "5. NUMERIC FORMATTING: NEVER use `FORMAT('FM999...', ...)` in SQL. Return raw numbers with `ROUND(val, 2)`.\n"
         "6. Never invent columns or tables: only use tables/columns listed in Available Tables / Staging Tables / Loaded Schema.\n"
-        "7. Never confuse dim_branch.store_tier ('Flagship','Standard','Express') with dim_branch.region ('North','South','East','West','Central').\n"
-        "8. DATE FILTERING: You do NOT receive live date bounds, min/max dates, or available fiscal quarters. Only add date/fiscal-quarter filters when the user explicitly requests them, or when they are relative to Live Temporal Ground Truth (e.g. 'yesterday', 'last Monday').\n"
-        "9. `prod` and `main` are STRICTLY READ-ONLY (never INSERT/UPDATE/DELETE/DROP/ALTER/CREATE on `prod` or `main`). Full mutable DDL/DML (`CREATE TABLE staging.X AS SELECT ...`, `INSERT`, `UPDATE`, `DELETE`, `ALTER`, `DROP`) IS allowed ONLY inside `staging.<table_name>`.\n"
-        "10. COUNT TRUTHFULNESS & LIMIT N: When the user asks for N items (e.g. '3 missing dates', 'top 3 mismatches'), use LIMIT N (and COUNT(*) OVER () AS total_matches when helpful), and NEVER claim N rows were found if fewer rows exist.\n\n"
+        f"{domain_rules}"
         f"{cal}\n"
         f"{tables_meta}\n\n"
         f"{staging_meta}\n\n"
@@ -188,15 +443,15 @@ def _build_system_prompt(tz_name: str, session_id: str, execution_mode: str = "a
 
 
 class ChatRequest(BaseModel):
-    question: str
+    question: str = Field(..., min_length=1, max_length=MAX_QUESTION_CHARS)
     model: str | None = None
     execution_mode: str = "auto"
     critic_enabled: bool = False
     critic_model: str | None = None
     session_id: str = "default"
     timezone: str = "Asia/Qatar"
-    max_retries: int = 2
-    max_tokens: int | None = None
+    max_retries: int = Field(default=2, ge=0, le=4)
+    max_tokens: int | None = Field(default=None, ge=64, le=16384)
 
 
 def _sanitize_user_prompt(q: str) -> str:
@@ -205,523 +460,1008 @@ def _sanitize_user_prompt(q: str) -> str:
     return strip_ansi(cleaned).strip() or q.strip()
 
 
-@app.post("/api/chat")
-async def chat(req: ChatRequest):
-    async def stream() -> AsyncIterator[str]:
-        s = load_settings()
-        primary = req.model or s.get("primary_model", "auto")
-        critic_spec = req.critic_model or s.get("critic_model", "groq:openai/gpt-oss-120b")
-        exec_mode = (req.execution_mode or "auto").lower()
-        if exec_mode not in ("auto", "hybrid", "sql_only", "chat_only"):
-            exec_mode = "auto"
-        max_tokens = int(req.max_tokens or s.get("max_output_tokens", 2048))
-        raw_question = _sanitize_user_prompt(req.question)
-        turn_index = sessions.next_turn_index(req.session_id)
-        steps: list[str] = []
+def _sql_tables(sql: str) -> list[str]:
+    """Table names referenced by a statement (for access audit; never row data)."""
+    try:
+        tree = sqlglot.parse_one(sql, read="duckdb")
+        return sorted({str(t.name) for t in tree.find_all(exp.Table) if t.name})
+    except Exception:
+        return []
 
-        def step(msg: str) -> str:
-            clean_msg = strip_ansi(msg)
-            steps.append(clean_msg)
-            return sse("thinking", {"step": clean_msg, "turn_index": turn_index})
 
-        yield step(f"Turn #{turn_index} | Model: {primary} | Mode: {exec_mode.upper()} | MaxTokens: {max_tokens} | TZ: {req.timezone}")
+async def _run_chat_stream(
+    req: ChatRequest, user: dict[str, Any] | None = None, client_ip: str = ""
+) -> AsyncIterator[str]:
+    eng = _resolve_engine(user)
+    uid = str(user["id"]) if user else None
+    allow_stg = (user.get("role") in ("admin", "analyst")) if user else True
 
-        # Separate pasted tabular data from instructions locally (privacy: raw rows NEVER go to LLM)
-        clean_question, pasted_headers, pasted_rows = split_instructions_and_data(raw_question)
-        if pasted_headers and pasted_rows:
-            st_info = ingest_tabular_to_staging(db_engine, pasted_headers, pasted_rows, table_name="uploaded_report", source_name="pasted_report")
+    s = load_settings()
+    primary = req.model or s.get("primary_model", "auto")
+    critic_spec = req.critic_model or s.get("critic_model", "groq:openai/gpt-oss-120b")
+    exec_mode = (req.execution_mode or "auto").lower()
+    if exec_mode not in ("auto", "hybrid", "sql_only", "chat_only"):
+        exec_mode = "auto"
+    max_tokens = int(req.max_tokens or s.get("max_output_tokens", 2048))
+    raw_question = _sanitize_user_prompt(req.question)
+    turn_index = sessions.next_turn_index(req.session_id, user_id=uid)
+    steps: list[str] = []
+
+    def step(msg: str) -> str:
+        clean_msg = strip_ansi(msg)
+        steps.append(clean_msg)
+        return sse("thinking", {"step": clean_msg, "turn_index": turn_index})
+
+    yield step(f"Turn #{turn_index} | Model: {primary} | Mode: {exec_mode.upper()} | MaxTokens: {max_tokens} | TZ: {req.timezone}")
+
+    # Separate pasted tabular data from instructions locally (privacy: raw rows NEVER go to LLM)
+    clean_question, pasted_headers, pasted_rows = split_instructions_and_data(raw_question)
+    if pasted_headers and pasted_rows:
+        if not allow_stg:
+            yield step("Skipped local staging ingestion (viewer role is read-only)")
+        else:
+            st_info = await asyncio.to_thread(
+                ingest_tabular_to_staging, eng, pasted_headers, pasted_rows,
+                table_name="uploaded_report", source_name="pasted_report",
+            )
             yield step(f"Separated {st_info['row_count']} data rows locally -> staging.uploaded_report (raw rows withheld from LLM)")
 
-        # Zero-Data Privacy Firewall: strip residual pasted rows / console dumps that were NOT ingested
-        # into staging, so raw data can never reach _call_single() (cloud or local).
-        scrubbed_question = scrub_prompt_data(clean_question)
-        if scrubbed_question != clean_question:
-            yield step("Stripped pasted data lines locally (zero-data firewall: raw rows never reach the LLM)")
-        clean_question = scrubbed_question or "Analyze the locally ingested data using the available schema."
+    scrubbed_question = scrub_prompt_data(clean_question)
+    if scrubbed_question != clean_question:
+        yield step("Stripped pasted data lines locally (zero-data firewall: raw rows never reach the LLM)")
+    clean_question = scrubbed_question or "Analyze the locally ingested data using the available schema."
 
-        # Pre-screen destructive DDL/DML
-        if exec_mode != "chat_only" and re.search(r"\b(DROP\s+TABLE|DELETE\s+(FROM|THE)|TRUNCATE|ALTER\s+TABLE|UPDATE\s+\w+\s+SET|INSERT\s+INTO)\b", clean_question, re.I) and not re.search(r"\b(total|sum|count|show|list|top)\b", clean_question, re.I):
-            msg = "Blocked by read-only safety guardrail: DDL/DML modifications are not allowed. Try a read-only SELECT question instead."
-            yield step("Blocked by read-only pre-screen")
-            prov, mod = parse_spec(primary)
+    # Pre-screen destructive DDL/DML
+    if exec_mode != "chat_only" and re.search(r"\b(DROP\s+TABLE|DELETE\s+(FROM|THE)|TRUNCATE|ALTER\s+TABLE|UPDATE\s+\w+\s+SET|INSERT\s+INTO)\b", clean_question, re.I) and not re.search(r"\b(total|sum|count|show|list|top)\b", clean_question, re.I):
+        msg = "Blocked by read-only safety guardrail: DDL/DML modifications are not allowed. Try a read-only SELECT question instead."
+        yield step("Blocked by read-only pre-screen")
+        prov, mod = parse_spec(primary)
+        sessions.record_turn(
+            session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
+            assistant_answer=msg, mode="CHAT_ONLY", executed_provider=prov, executed_model=mod,
+            thinking_steps=steps, user_id=uid,
+        )
+        yield sse("result", {
+            "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": msg,
+            "sql": "", "columns": [], "rows": [], "row_count": 0, "blocked": True,
+            "executed_provider": prov, "executed_model": mod, "executed_spec": primary,
+            "used_fallback": False, "fallback_reason": None, "thinking_steps": steps,
+        })
+        return
+
+    is_pure_greeting = (
+        exec_mode == "auto"
+        and bool(re.fullmatch(r"(hi|hello|hey|good\s+(morning|afternoon|evening)|thanks?|thank\s+you|bye|how\s+are\s+you)[\s!?.]*", clean_question, re.I))
+    )
+
+    if exec_mode == "chat_only" or is_pure_greeting:
+        sys_prompt = _build_system_prompt(req.timezone, req.session_id, execution_mode="chat_only", engine=eng, user_id=uid)
+        yield step("Mode: CHAT_ONLY (skipping SQL & DB execution)")
+        try:
+            res = await generate_with_failover(
+                primary, sys_prompt, clean_question, temperature=0.2, max_tokens=max_tokens,
+                task_hint={"complexity": "simple", "execution_mode": "chat_only"},
+            )
+            if res.get("used_fallback"):
+                yield step(f"Failover triggered -> {res['executed_spec']} ({res.get('fallback_reason')})")
+            else:
+                yield step(f"Model {res['executed_spec']} responded in {res['latency_ms']} ms")
+            parsed = _parse_json_response(res["text"])
+            chat_resp = str(parsed.get("chat_response") or res["text"]).strip()
+            if not chat_resp:
+                chat_resp = "I'm in Chat Only mode (no database query executed). How can I help with Power BI, DAX, or SQL?"
             sessions.record_turn(
                 session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
-                assistant_answer=msg, mode="CHAT_ONLY", executed_provider=prov, executed_model=mod,
-                thinking_steps=steps,
+                assistant_answer=chat_resp, mode="CHAT_ONLY",
+                executed_provider=res["executed_provider"], executed_model=res["executed_model"],
+                fallback_reason=res.get("fallback_reason"), thinking_steps=steps, user_id=uid,
             )
             yield sse("result", {
-                "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": msg,
-                "sql": "", "columns": [], "rows": [], "row_count": 0, "blocked": True,
-                "executed_provider": prov, "executed_model": mod, "executed_spec": primary,
-                "used_fallback": False, "fallback_reason": None, "thinking_steps": steps,
+                "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": chat_resp,
+                "sql": "", "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
+                "executed_provider": res["executed_provider"], "executed_model": res["executed_model"],
+                "executed_spec": res["executed_spec"], "used_fallback": res["used_fallback"],
+                "fallback_reason": res.get("fallback_reason"), "thinking_steps": steps,
+            })
+            return
+        except Exception as exc:
+            fallback_msg = (
+                "Hello! I'm your Power BI, DBMS & SQL DuckDB Assistant (Chat Only mode — no database query executed). "
+                f"Note: model provider call failed ({exc})."
+            )
+            yield step(f"CHAT_ONLY fallback used: {exc}")
+            sessions.record_turn(
+                session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
+                assistant_answer=fallback_msg, mode="CHAT_ONLY", executed_provider="fallback",
+                executed_model="chat_only_fallback", error=str(exc), thinking_steps=steps, user_id=uid,
+            )
+            yield sse("result", {
+                "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": fallback_msg,
+                "sql": "", "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
+                "executed_provider": "fallback", "executed_model": "chat_only_fallback",
+                "executed_spec": "fallback:chat_only_fallback", "used_fallback": True,
+                "fallback_reason": str(exc), "thinking_steps": steps,
             })
             return
 
-        # Keep pure greetings/chitchat in CHAT_ONLY without running unrelated SQL
-        is_pure_greeting = (
-            exec_mode == "auto"
-            and bool(re.fullmatch(r"(hi|hello|hey|good\s+(morning|afternoon|evening)|thanks?|thank\s+you|bye|how\s+are\s+you)[\s!?.]*", clean_question, re.I))
-        )
+    prior_turns_now = sessions.get_history(req.session_id, user_id=uid)
+    prev_turn = prior_turns_now[-1] if prior_turns_now else None
+    is_repeat_same_question = bool(
+        prev_turn and prev_turn.get("user_prompt", "").strip().lower() == clean_question.strip().lower()
+    )
 
-        # Pure CHAT_ONLY mode (or pure greeting in auto mode): skip SQL generation & DB execution completely
-        if exec_mode == "chat_only" or is_pure_greeting:
-            sys_prompt = _build_system_prompt(req.timezone, req.session_id, execution_mode="chat_only")
-            yield step("Mode: CHAT_ONLY (skipping SQL & DB execution)")
-            try:
-                res = await generate_with_failover(
-                    primary, sys_prompt, clean_question, temperature=0.2, max_tokens=max_tokens,
-                    task_hint={"complexity": "simple", "execution_mode": "chat_only"},
+    target_staged = resolve_staged_table_name(eng, clean_question)
+    clean_question = re.sub(r"@staging\.([a-zA-Z0-9_]+)", r"staging.\1", clean_question, flags=re.I)
+
+    # 6-step Data Science & ML Prediction workflow (always recalculates freshly from live data)
+    if allow_stg and (
+        is_ds_prediction_request(clean_question) or is_ds_followup_request(clean_question, prior_turns_now)
+    ):
+        yield step("Running 6-step Data Science & ML pipeline in isolated `staging` schema…")
+        ds_res = await asyncio.to_thread(run_ds_pipeline, eng, clean_question, source_table=target_staged)
+        if ds_res.get("ok"):
+            out_mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
+            diag = ds_res.get("diagnostics") or {}
+            v = ds_res.get("validation") or {}
+            fc_mean = float(diag.get("forecast_mean") or 0.0)
+            band = float(diag.get("band_half") or 0.0)
+            total = float(diag.get("forecast_total") or 0.0)
+            headline = (
+                f"{ds_res['horizon']}-day forecast for {ds_res['metric']}: {fc_mean:,.0f}/day "
+                f"({ds_res['target_date_range']}), 95% range ±{band:,.0f}/day, horizon total ≈ {total:,.0f}. "
+                f"Model: {ds_res.get('model_label') or ds_res['model_name']}."
+            )
+            if v:
+                headline += (
+                    f" Backtest on the last {v.get('holdout_days', '?')} day(s): "
+                    f"{v.get('mae', 0):,.0f}/day average error ({v.get('mape', 0):.1f}% MAPE)."
                 )
-                if res.get("used_fallback"):
-                    yield step(f"Failover triggered -> {res['executed_spec']} ({res.get('fallback_reason')})")
-                else:
-                    yield step(f"Model {res['executed_spec']} responded in {res['latency_ms']} ms")
-                parsed = _parse_json_response(res["text"])
-                chat_resp = str(parsed.get("chat_response") or res["text"]).strip()
-                if not chat_resp:
-                    chat_resp = "I'm in Chat Only mode (no database query executed). How can I help with Power BI, DAX, or SQL?"
+            insights = ds_res.get("insights") or []
+            summary_msg = "" if out_mode == "SQL_ONLY" else headline
+            recorded_answer = summary_msg + "".join(f"\n• {i}" for i in insights) if summary_msg else ""
+            yield step(
+                f"Persisted forecast to {ds_res['table']} -> {len(ds_res['rows'])} row(s) "
+                f"(history + forecast), {len(insights)} insight(s)"
+            )
+            sessions.record_turn(
+                session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
+                assistant_answer=recorded_answer, mode=out_mode, executed_provider="duckdb",
+                executed_model="ds_pipeline_ols", sql=ds_res["sql"],
+                result_summary=f"{len(ds_res['rows'])} forecast row(s)", thinking_steps=steps, user_id=uid,
+            )
+            yield sse("result", {
+                "turn_index": turn_index, "mode": out_mode, "chat_response": summary_msg,
+                "insights": insights,
+                "sql": ds_res["sql"], "columns": ds_res["columns"], "rows": ds_res["rows"],
+                "row_count": len(ds_res["rows"]), "exec_ms": 5.0,
+                "chart": ds_res.get("chart"),
+                "executed_provider": "duckdb", "executed_model": "ds_pipeline_ols",
+                "executed_spec": "duckdb:ds_pipeline_ols", "used_fallback": False,
+                "fallback_reason": None, "thinking_steps": steps,
+            })
+            return
+        yield step(f"DS pipeline note: {ds_res.get('error')} — falling back to SQL LLM")
+
+    # Growth question: recalculate forecast freshly if repeated so live DB updates are reflected
+    if is_growth_question(clean_question):
+        if is_repeat_same_question and allow_stg and (eng.has_retail_schema() or target_staged):
+            await asyncio.to_thread(run_ds_pipeline, eng, "forecast next 14 days", source_table=target_staged)
+        trend_res = await asyncio.to_thread(answer_trend_question, eng, "sales_forecast")
+        if trend_res:
+            yield step("Answering the trend question from staging.sales_forecast (monthly aggregate, no LLM data access)…")
+            n_trend = len(trend_res["rows"])
+            out_mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
+            answer = "" if out_mode == "SQL_ONLY" else trend_res["chat"]
+            sessions.record_turn(
+                session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
+                assistant_answer=answer, mode=out_mode, executed_provider="duckdb",
+                executed_model="ds_trend_summary", sql=trend_res["sql"],
+                result_summary=f"{n_trend} month(s) summarised", thinking_steps=steps, user_id=uid,
+            )
+            yield sse("result", {
+                "turn_index": turn_index, "mode": out_mode, "chat_response": answer,
+                "sql": trend_res["sql"], "columns": trend_res["columns"], "rows": trend_res["rows"],
+                "row_count": n_trend, "exec_ms": 2.0, "chart": trend_res["chart"],
+                "executed_provider": "duckdb", "executed_model": "ds_trend_summary",
+                "executed_spec": "duckdb:ds_trend_summary", "used_fallback": False,
+                "fallback_reason": None, "thinking_steps": steps,
+            })
+            return
+
+    # Deterministic reconciliation:
+    # - Always run if target report changed (new fingerprint, even right after a prior reconciler turn)
+    # - Always recalculate if user asked the exact same reconciliation question again or requested refresh/recheck
+    # - Only skip when user asks a *different* targeted follow-up (e.g. "> 200") on the same unchanged table
+    force_rerun = bool(re.search(r"\b(again|recheck|rerun|re-run|refresh|fresh)\b", clean_question, re.I))
+    if target_staged and exec_mode != "sql_only":
+        fp = eng.get_staging_fingerprint(target_staged)
+        fp_key = (uid or "direct", req.session_id, target_staged)
+        prev_rec = _LAST_RECONCILE_FP.get(fp_key)
+        fp_changed = (prev_rec is None) or (fp != prev_rec.get("fp"))
+        same_rec_q = bool(prev_rec and prev_rec.get("q") == clean_question.strip().lower())
+        if fp_changed or same_rec_q or force_rerun:
+            rec = await asyncio.to_thread(run_deterministic_reconciliation, eng, clean_question, table_name=target_staged)
+        else:
+            rec = None
+            if re.search(r"\b(compar\w*|reconcil\w*|audit\w*|discrepanc\w*)\b", clean_question, re.I):
+                yield step("Routing targeted follow-up to SQL LLM…")
+        if rec is not None:
+            if not rec.get("ok"):
+                err_msg = f"Reconciliation query failed (cannot verify discrepancies): {rec.get('error')}"
+                yield step(err_msg)
                 sessions.record_turn(
                     session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
-                    assistant_answer=chat_resp, mode="CHAT_ONLY",
-                    executed_provider=res["executed_provider"], executed_model=res["executed_model"],
-                    fallback_reason=res.get("fallback_reason"), thinking_steps=steps,
+                    assistant_answer=err_msg, mode="HYBRID", executed_provider="duckdb",
+                    executed_model="deterministic_reconciler", sql=rec.get("sql", ""),
+                    error=rec.get("error"), thinking_steps=steps, user_id=uid,
                 )
                 yield sse("result", {
-                    "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": chat_resp,
-                    "sql": "", "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
-                    "executed_provider": res["executed_provider"], "executed_model": res["executed_model"],
-                    "executed_spec": res["executed_spec"], "used_fallback": res["used_fallback"],
-                    "fallback_reason": res.get("fallback_reason"), "thinking_steps": steps,
-                })
-                return
-            except Exception as exc:
-                fallback_msg = (
-                    "Hello! I'm your Power BI, DBMS & SQL DuckDB Assistant (Chat Only mode — no database query executed). "
-                    f"Note: model provider call failed ({exc})."
-                )
-                yield step(f"CHAT_ONLY fallback used: {exc}")
-                sessions.record_turn(
-                    session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
-                    assistant_answer=fallback_msg, mode="CHAT_ONLY", executed_provider="fallback",
-                    executed_model="chat_only_fallback", error=str(exc), thinking_steps=steps,
-                )
-                yield sse("result", {
-                    "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": fallback_msg,
-                    "sql": "", "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
-                    "executed_provider": "fallback", "executed_model": "chat_only_fallback",
-                    "executed_spec": "fallback:chat_only_fallback", "used_fallback": True,
-                    "fallback_reason": str(exc), "thinking_steps": steps,
-                })
-                return
-
-        # Resolve @staging.<table> or most recent staged table
-        target_staged = resolve_staged_table_name(db_engine, clean_question)
-        clean_question = re.sub(r"@staging\.([a-zA-Z0-9_]+)", r"staging.\1", clean_question, flags=re.I)
-
-        # 6-step Data Science & ML Prediction workflow in staging.* (zero raw rows sent to LLM)
-        # A horizon follow-up ("next two months") inherits the forecast intent instead of
-        # becoming a future-dated SELECT that returns 0 rows.
-        if is_ds_prediction_request(clean_question) or is_ds_followup_request(
-            clean_question, sessions.get_history(req.session_id)
-        ):
-            yield step("Running 6-step Data Science & ML pipeline in isolated `staging` schema…")
-            ds_res = run_ds_pipeline(db_engine, clean_question, source_table=target_staged)
-            if ds_res.get("ok"):
-                out_mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
-                diag = ds_res.get("diagnostics") or {}
-                v = ds_res.get("validation") or {}
-                fc_mean = float(diag.get("forecast_mean") or 0.0)
-                band = float(diag.get("band_half") or 0.0)
-                total = float(diag.get("forecast_total") or 0.0)
-                headline = (
-                    f"{ds_res['horizon']}-day forecast for {ds_res['metric']}: {fc_mean:,.0f}/day "
-                    f"({ds_res['target_date_range']}), 95% range ±{band:,.0f}/day, horizon total ≈ {total:,.0f}. "
-                    f"Model: {ds_res.get('model_label') or ds_res['model_name']}."
-                )
-                if v:
-                    headline += (
-                        f" Backtest on the last {v.get('holdout_days', '?')} day(s): "
-                        f"{v.get('mae', 0):,.0f}/day average error ({v.get('mape', 0):.1f}% MAPE)."
-                    )
-                insights = ds_res.get("insights") or []
-                summary_msg = "" if out_mode == "SQL_ONLY" else headline
-                recorded_answer = summary_msg + "".join(f"\n• {i}" for i in insights) if summary_msg else ""
-                yield step(
-                    f"Persisted forecast to {ds_res['table']} -> {len(ds_res['rows'])} row(s) "
-                    f"(history + forecast), {len(insights)} insight(s)"
-                )
-                sessions.record_turn(
-                    session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
-                    assistant_answer=recorded_answer, mode=out_mode, executed_provider="duckdb",
-                    executed_model="ds_pipeline_ols", sql=ds_res["sql"],
-                    result_summary=f"{len(ds_res['rows'])} forecast row(s)", thinking_steps=steps,
-                )
-                yield sse("result", {
-                    "turn_index": turn_index, "mode": out_mode, "chat_response": summary_msg,
-                    "insights": insights,
-                    "sql": ds_res["sql"], "columns": ds_res["columns"], "rows": ds_res["rows"],
-                    "row_count": len(ds_res["rows"]), "exec_ms": 5.0,
-                    "chart": ds_res.get("chart"),
-                    "executed_provider": "duckdb", "executed_model": "ds_pipeline_ols",
-                    "executed_spec": "duckdb:ds_pipeline_ols", "used_fallback": False,
-                    "fallback_reason": None, "thinking_steps": steps,
-                })
-                return
-            yield step(f"DS pipeline note: {ds_res.get('error')} — falling back to SQL LLM")
-
-        # "Is sales growing?" — answer deterministically from the persisted forecast with a
-        # small monthly aggregate instead of dumping the whole forecast table.
-        if is_growth_question(clean_question):
-            trend_res = answer_trend_question(db_engine, "sales_forecast")
-            if trend_res:
-                yield step("Answering the trend question from staging.sales_forecast (monthly aggregate, no LLM data access)…")
-                n_trend = len(trend_res["rows"])
-                out_mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
-                answer = "" if out_mode == "SQL_ONLY" else trend_res["chat"]
-                sessions.record_turn(
-                    session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
-                    assistant_answer=answer, mode=out_mode, executed_provider="duckdb",
-                    executed_model="ds_trend_summary", sql=trend_res["sql"],
-                    result_summary=f"{n_trend} month(s) summarised", thinking_steps=steps,
-                )
-                yield sse("result", {
-                    "turn_index": turn_index, "mode": out_mode, "chat_response": answer,
-                    "sql": trend_res["sql"], "columns": trend_res["columns"], "rows": trend_res["rows"],
-                    "row_count": n_trend, "exec_ms": 2.0, "chart": trend_res["chart"],
-                    "executed_provider": "duckdb", "executed_model": "ds_trend_summary",
-                    "executed_spec": "duckdb:ds_trend_summary", "used_fallback": False,
-                    "fallback_reason": None, "thinking_steps": steps,
-                })
-                return
-
-        # Deterministic reconciliation ONLY on explicit full report-vs-DB reconciliation asks
-        # when staging fingerprint changed since last reconciliation in this session (or user asked to re-run)
-        if target_staged and exec_mode != "sql_only":
-            fp = db_engine.get_staging_fingerprint(target_staged)
-            force_rerun = bool(re.search(r"\b(again|recheck|rerun|re-run|refresh|fresh)\b", clean_question, re.I))
-            if fp != _LAST_RECONCILE_FP.get(req.session_id) or force_rerun:
-                rec = run_deterministic_reconciliation(db_engine, clean_question, table_name=target_staged)
-            else:
-                rec = None
-                if re.search(r"\b(compar\w*|reconcil\w*|audit\w*|discrepanc\w*)\b", clean_question, re.I):
-                    yield step("Staged table already reconciled in this session — routing to SQL LLM for targeted query…")
-            if rec is not None:
-                if not rec.get("ok"):
-                    err_msg = f"Reconciliation query failed (cannot verify discrepancies): {rec.get('error')}"
-                    yield step(err_msg)
-                    sessions.record_turn(
-                        session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
-                        assistant_answer=err_msg, mode="HYBRID", executed_provider="duckdb",
-                        executed_model="deterministic_reconciler", sql=rec.get("sql", ""),
-                        error=rec.get("error"), thinking_steps=steps,
-                    )
-                    yield sse("result", {
-                        "turn_index": turn_index, "mode": "HYBRID", "chat_response": err_msg,
-                        "sql": rec.get("sql", ""), "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
-                        "executed_provider": "duckdb", "executed_model": "deterministic_reconciler",
-                        "executed_spec": "duckdb:deterministic_reconciler", "used_fallback": False,
-                        "fallback_reason": None, "thinking_steps": steps,
-                    })
-                    return
-
-                _LAST_RECONCILE_FP[req.session_id] = fp
-                out_mode = "HYBRID"
-                n_disc = len(rec["rows"])
-                count_note = f" {rec['count_note']}" if rec.get("count_note") else ""
-                summary_msg = (
-                    "" if out_mode == "SQL_ONLY"
-                    else f"Deterministic reconciliation ({rec['metric_compared']}) across {rec['report_rows']} report rows: "
-                         f"{rec.get('total_matches', n_disc)} discrepancy/missing row(s) found; {rec['duplicate_rows']} duplicate row(s) in report.{count_note}"
-                )
-                yield step(f"Deterministic reconciliation complete -> {n_disc} discrepancy row(s)")
-                sessions.record_turn(
-                    session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
-                    assistant_answer=summary_msg, mode=out_mode, executed_provider="duckdb",
-                    executed_model="deterministic_reconciler", sql=rec["sql"],
-                    result_summary=f"{n_disc} discrepancy row(s)", thinking_steps=steps,
-                )
-                yield sse("result", {
-                    "turn_index": turn_index, "mode": out_mode, "chat_response": summary_msg,
-                    "sql": rec["sql"], "columns": rec["columns"], "rows": rec["rows"],
-                    "row_count": n_disc, "exec_ms": 1.0,
+                    "turn_index": turn_index, "mode": "HYBRID", "chat_response": err_msg,
+                    "sql": rec.get("sql", ""), "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
                     "executed_provider": "duckdb", "executed_model": "deterministic_reconciler",
                     "executed_spec": "duckdb:deterministic_reconciler", "used_fallback": False,
                     "fallback_reason": None, "thinking_steps": steps,
                 })
                 return
 
-        sys_prompt = _build_system_prompt(req.timezone, req.session_id, execution_mode=exec_mode)
-        user_msg = clean_question
-        is_complex = bool(
-            db_engine.staging_tables
-            or req.critic_enabled
-            or re.search(r"\b(join|compare|reconcile|rank|top|trend|quarter|month|year|margin|return|each|per|by)\b", clean_question, re.I)
-        )
-        task_hint = {"complexity": "complex" if is_complex else "simple", "execution_mode": exec_mode}
-        last_exec: dict[str, Any] = {}
-        sql = ""
-        cols: list[str] = []
-        rows: list[list[Any]] = []
-        chat_resp = ""
-        mode = "CHAT_ONLY"
-        exec_ms = 0.0
-        critic_fix_sql = ""
-        is_verification_challenge = bool(re.search(
-            r"\b(are you sure|check again|recheck|verify|only\s+\d+\s+tables|really|wrong count|not\s+\d+)\b",
-            clean_question, re.IGNORECASE,
-        ))
-        prior_turns = sessions.get_history(req.session_id)
-        prior_sql = next((t.get("sql", "") for t in reversed(prior_turns) if t.get("sql")), "")
-
-        for attempt in range(1, max(1, req.max_retries) + 2):
-            yield step(f"Calling {primary} (attempt {attempt})…")
-            try:
-                res = await generate_with_failover(primary, sys_prompt, user_msg, temperature=0.0, max_tokens=max_tokens, task_hint=task_hint)
-                last_exec = res
-            except Exception as exc:
-                if critic_fix_sql:
-                    ok_cf, safe_cf, cols_cf, rows_cf, _ = db_engine.guardrail_and_execute(critic_fix_sql)
-                    if ok_cf:
-                        sql, cols, rows, mode = safe_cf, cols_cf, rows_cf, "HYBRID"
-                        chat_resp = "Executed the verified query from the critic check:"
-                        break
-                err_msg = f"All providers failed: {exc}"
-                yield step(err_msg)
-                sessions.record_turn(
-                    session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
-                    assistant_answer=err_msg, mode="CHAT_ONLY", executed_provider="none",
-                    executed_model="none", error=err_msg, thinking_steps=steps,
-                )
-                yield sse("error", {"message": err_msg, "turn_index": turn_index})
-                return
-
-            if res["used_fallback"]:
-                yield step(f"Failover triggered -> {res['executed_spec']} ({res['fallback_reason']})")
-            else:
-                yield step(f"Model {res['executed_spec']} responded in {res['latency_ms']} ms")
-
-            parsed = _parse_json_response(res["text"])
-            mode = str(parsed.get("mode", "CHAT_ONLY")).upper()
-            if mode not in ("CHAT_ONLY", "HYBRID", "SQL_ONLY"):
-                mode = "HYBRID" if parsed.get("sql") else "CHAT_ONLY"
-            chat_resp = str(parsed.get("chat_response", "")).strip()
-            sql = str(parsed.get("sql", "")).strip()
-
-            # Prevent stale echo when user challenges a prior DB answer, critic requested a SQL retry, or mode/reconcile forces SQL
-            is_reconcile_or_staged = bool(
-                target_staged and re.search(r"\b(compar|reconcil|discrepanc|diff|mismatch|missing|duplicate|verify|audit|report|staging)", clean_question, re.I)
+            _LAST_RECONCILE_FP[fp_key] = {"fp": fp, "q": clean_question.strip().lower()}
+            out_mode = "HYBRID"
+            n_disc = len(rec["rows"])
+            count_note = f" {rec['count_note']}" if rec.get("count_note") else ""
+            summary_msg = (
+                f"Deterministic reconciliation ({rec['metric_compared']}) across {rec['report_rows']} report rows: "
+                f"{rec.get('total_matches', n_disc)} discrepancy/missing row(s) found; {rec['duplicate_rows']} duplicate row(s) in report.{count_note}"
             )
-            force_sql_mode = exec_mode in ("hybrid", "sql_only") or is_reconcile_or_staged
-            if (mode == "CHAT_ONLY" or not sql) and (is_verification_challenge or critic_fix_sql or force_sql_mode):
-                if critic_fix_sql:
-                    yield step("Applying critic's corrected SQL directly to keep HYBRID execution…")
-                    sql = critic_fix_sql
-                    mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
-                elif attempt <= req.max_retries:
-                    yield step("Forcing fresh DuckDB SQL query…")
-                    user_msg = (
-                        f"Question: {clean_question}\n"
-                        f"Prior SQL for reference: {prior_sql}\n"
-                        "You MUST query the live DuckDB database (non-empty 'sql') to answer from current live data."
-                    )
-                    continue
-                elif prior_sql and is_verification_challenge:
-                    # Only a challenge to the previous answer may replay its SQL. Reusing it
-                    # for a NEW question answered that older question instead (e.g. the user
-                    # asked to update report values and got the previous 120-row listing).
-                    yield step("No new SQL produced — re-showing the previous query this turn challenges…")
-                    sql = prior_sql
-                    mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
+            yield step(f"Deterministic reconciliation complete -> {n_disc} discrepancy row(s)")
+            sessions.record_turn(
+                session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
+                assistant_answer=summary_msg, mode=out_mode, executed_provider="duckdb",
+                executed_model="deterministic_reconciler", sql=rec["sql"],
+                result_summary=f"{n_disc} discrepancy row(s)", thinking_steps=steps, user_id=uid,
+            )
+            yield sse("result", {
+                "turn_index": turn_index, "mode": out_mode, "chat_response": summary_msg,
+                "sql": rec["sql"], "columns": rec["columns"], "rows": rec["rows"],
+                "row_count": n_disc, "exec_ms": 1.0,
+                "executed_provider": "duckdb", "executed_model": "deterministic_reconciler",
+                "executed_spec": "duckdb:deterministic_reconciler", "used_fallback": False,
+                "fallback_reason": None, "thinking_steps": steps,
+            })
+            return
 
-            if mode == "CHAT_ONLY" or not sql:
-                mode = "CHAT_ONLY"
-                yield step("Mode: CHAT_ONLY (no database query needed)")
-                break
+    sys_prompt = _build_system_prompt(req.timezone, req.session_id, execution_mode=exec_mode, engine=eng, user_id=uid)
+    user_msg = clean_question
+    is_complex = bool(
+        eng.staging_tables
+        or req.critic_enabled
+        or re.search(r"\b(join|compare|reconcile|rank|top|trend|quarter|month|year|margin|return|each|per|by)\b", clean_question, re.I)
+    )
+    task_hint = {"complexity": "complex" if is_complex else "simple", "execution_mode": exec_mode}
+    last_exec: dict[str, Any] = {}
+    sql = ""
+    cols: list[str] = []
+    rows: list[list[Any]] = []
+    chat_resp = ""
+    mode = "CHAT_ONLY"
+    exec_ms = 0.0
+    critic_fix_sql = ""
+    is_verification_challenge = bool(re.search(
+        r"\b(are you sure|check again|recheck|verify|only\s+\d+\s+tables|really|wrong count|not\s+\d+)\b",
+        clean_question, re.IGNORECASE,
+    ))
+    prior_sql = next((t.get("sql", "") for t in reversed(prior_turns_now) if t.get("sql")), "")
+    prev_was_data_turn = bool(prev_turn and prev_turn.get("mode") in ("HYBRID", "SQL_ONLY") and prev_turn.get("sql"))
 
-            if exec_mode == "sql_only":
-                mode = "SQL_ONLY"
-                chat_resp = ""
-            else:
-                mode = "HYBRID"
-
-            yield step("Validating SQL AST + DuckDB EXPLAIN dry-run…")
-            t0 = time.perf_counter()
-            ok, safe_sql, cols, rows, err = db_engine.guardrail_and_execute(sql, allow_staging_ddl=True)
-            exec_ms = round((time.perf_counter() - t0) * 1000, 1)
-            sql = safe_sql
-
-            if not ok:
-                err_clean = strip_ansi(err)
-                yield step(f"SQL/EXPLAIN error: {err_clean}")
-                if attempt <= req.max_retries:
-                    # ZERO-DATA: DuckDB errors can quote failing cell values, so only a
-                    # value-redacted copy of the error may travel to the LLM.
-                    user_msg = (
-                        f"Original Question: {clean_question}\n"
-                        f"Your SQL failed with error: {sanitize_error_text(err_clean)}\n"
-                        "Fix the DuckDB SQL (never use FORMAT('FM999...', ...), use ROUND(val,2); for table/schema questions query information_schema.tables) and return valid JSON."
-                    )
-                    continue
-                # Safe metadata fallback if user asked about tables/schema
-                if re.search(r"\b(how many tables|list tables|tables in|current database)\b", clean_question, re.I):
-                    fb_sql = (
-                        "SELECT COUNT(*) AS table_count FROM information_schema.tables "
-                        "WHERE table_catalog = 'prod' AND table_schema = 'main' AND table_type = 'BASE TABLE'"
-                        if db_engine._has_prod
-                        else "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = 'main'"
-                    )
-                    ok_fb, safe_fb, cols_fb, rows_fb, _ = db_engine.guardrail_and_execute(fb_sql)
-                    if ok_fb:
-                        sql, cols, rows, mode = safe_fb, cols_fb, rows_fb, "HYBRID"
-                        chat_resp = "Here is the exact table count from DuckDB's read-only metadata catalog:"
-                        break
-                chat_resp = (
-                    f"Why the query didn't run: {err_clean}. "
-                    "Workaround: Check the exact table/column names in the Schema panel (or ask 'List all tables' / 'Show net sales by region') and try again."
+    for attempt in range(1, max(1, req.max_retries) + 2):
+        yield step(f"Calling {primary} (attempt {attempt})…")
+        try:
+            res = await generate_with_failover(primary, sys_prompt, user_msg, temperature=0.0, max_tokens=max_tokens, task_hint=task_hint)
+            last_exec = res
+        except Exception as exc:
+            if critic_fix_sql:
+                ok_cf, safe_cf, cols_cf, rows_cf, _ = await asyncio.to_thread(
+                    eng.guardrail_and_execute, critic_fix_sql, allow_staging_ddl=allow_stg
                 )
-                mode = "CHAT_ONLY"
-                break
+                if ok_cf:
+                    sql, cols, rows, mode = safe_cf, cols_cf, rows_cf, "HYBRID"
+                    chat_resp = "Executed the verified query from the critic check:"
+                    break
+            err_msg = f"All providers failed: {exc}"
+            yield step(err_msg)
+            sessions.record_turn(
+                session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
+                assistant_answer=err_msg, mode="CHAT_ONLY", executed_provider="none",
+                executed_model="none", error=err_msg, thinking_steps=steps, user_id=uid,
+            )
+            yield sse("error", {"message": err_msg, "turn_index": turn_index})
+            return
 
-            yield step(f"Executed DuckDB query in {exec_ms} ms -> {len(rows)} row(s)")
+        if res["used_fallback"]:
+            yield step(f"Failover triggered -> {res['executed_spec']} ({res['fallback_reason']})")
+        else:
+            yield step(f"Model {res['executed_spec']} responded in {res['latency_ms']} ms")
 
-            # Optional Critic pass (isolated — never stored in user turn history)
-            if req.critic_enabled:
-                yield step(f"Critic ({critic_spec}) verifying SQL & results…")
-                c_sys = (
-                    "You are a Power BI, DBMS & SQL Verification Critic. Verify if the SQL answers the user's question and matches the live schema/dates.\n"
-                    'Reply ONLY JSON: {"verdict":"ACCEPT"|"RETRY","critique":"short reason","fix":"complete corrected DuckDB SELECT SQL query if RETRY else empty string"}'
-                )
-                # ZERO-DATA: the critic receives ONLY the question, the SQL, and schema DDL — never results.
-                c_usr = (
+        parsed = _parse_json_response(res["text"])
+        mode = str(parsed.get("mode", "CHAT_ONLY")).upper()
+        if mode not in ("CHAT_ONLY", "HYBRID", "SQL_ONLY"):
+            mode = "HYBRID" if parsed.get("sql") else "CHAT_ONLY"
+        chat_resp = str(parsed.get("chat_response", "")).strip()
+        sql = str(parsed.get("sql", "")).strip()
+
+        is_reconcile_or_staged = bool(
+            target_staged and re.search(r"\b(compar|reconcil|discrepanc|diff|mismatch|missing|duplicate|verify|audit|report|staging)", clean_question, re.I)
+        )
+        force_recalc_repeat = is_repeat_same_question and prev_was_data_turn
+        force_sql_mode = exec_mode in ("hybrid", "sql_only") or is_reconcile_or_staged or force_recalc_repeat
+        if (mode == "CHAT_ONLY" or not sql) and (is_verification_challenge or critic_fix_sql or force_sql_mode):
+            if critic_fix_sql:
+                yield step("Applying critic's corrected SQL directly to keep HYBRID execution…")
+                sql = critic_fix_sql
+                mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
+            elif attempt <= req.max_retries:
+                yield step("Forcing fresh DuckDB SQL query…")
+                user_msg = (
                     f"Question: {clean_question}\n"
-                    f"SQL: {sql}\n"
-                    f"Schema (schema-only; no data values are available to any LLM):\n{db_engine.schema_ddl()}"
+                    f"Prior SQL for reference: {prior_sql}\n"
+                    "You MUST query the live DuckDB database (non-empty 'sql') to recalculate live results freshly."
                 )
-                try:
-                    c_res = await generate_with_failover(
-                        critic_spec, c_sys, c_usr, max_tokens=min(max_tokens, 1024), purpose="critic",
-                    )
-                    c_obj = _parse_json_response(c_res["text"])
-                    if str(c_obj.get("verdict", "ACCEPT")).upper() == "RETRY" and attempt <= req.max_retries:
-                        fix_hint = c_obj.get("fix") or c_obj.get("critique") or "Fix SQL filters."
-                        if isinstance(c_obj.get("fix"), str) and re.match(r"^\s*(SELECT|WITH)\b", c_obj["fix"], re.I):
-                            critic_fix_sql = c_obj["fix"].strip()
-                        yield step(f"Critic ({c_res['executed_spec']}) flagged RETRY: {fix_hint}")
-                        user_msg = (
-                            f"Original Question: {clean_question}\nSQL: {sql}\nCritic Feedback: {fix_hint}\n"
-                            "You MUST return mode='HYBRID' with a valid corrected DuckDB SELECT query in 'sql' (do NOT drop to CHAT_ONLY)."
-                        )
-                        continue
-                    yield step(f"Critic ({c_res['executed_spec']}) verdict: ACCEPT")
-                except Exception as c_exc:
-                    yield step(f"Critic skipped: {c_exc}")
+                continue
+            elif prior_sql and (is_verification_challenge or force_recalc_repeat):
+                yield step("Re-executing live SQL query against DuckDB to recalculate results…")
+                sql = prior_sql
+                mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
+
+        if mode == "CHAT_ONLY" or not sql:
+            mode = "CHAT_ONLY"
+            yield step("Mode: CHAT_ONLY (no database query needed)")
             break
 
-        if mode == "HYBRID":
-            if not rows:
-                empty_notice = (
-                    "0 row(s) returned from DuckDB. The dates, categories, or IDs you filtered on "
-                    "may fall outside the loaded data — check the exact column names in the Schema "
-                    "panel, or widen the date range."
+        # Penalize consecutive identical SQL ONLY when the user asked a DIFFERENT question
+        norm_new_sql = re.sub(r"\s+limit\s+\d+$", "", re.sub(r"\s+", " ", sql.strip().rstrip(";").lower()))
+        norm_prev_sql = re.sub(r"\s+limit\s+\d+$", "", re.sub(r"\s+", " ", (prior_sql or "").strip().rstrip(";").lower()))
+        prev_q = (prev_turn.get("user_prompt", "") if prev_turn else "").strip().lower()
+        if (
+            norm_prev_sql
+            and norm_new_sql == norm_prev_sql
+            and prev_q != clean_question.strip().lower()
+            and not is_verification_challenge
+            and not force_rerun
+            and attempt <= req.max_retries
+        ):
+            yield step("Penalizing consecutive identical SQL — retrying with anti-repeat constraint…")
+            user_msg = (
+                f"PENALTY: Your SQL was identical to the previous turn's SQL even though the user asked a NEW question/refinement: '{clean_question}'.\n"
+                "You MUST write a DIFFERENT DuckDB SELECT query that directly satisfies the new request."
+            )
+            continue
+
+        if exec_mode == "sql_only":
+            mode = "SQL_ONLY"
+            chat_resp = ""
+        else:
+            mode = "HYBRID"
+
+        yield step("Validating SQL AST + DuckDB EXPLAIN dry-run…")
+        t0 = time.perf_counter()
+        ok, safe_sql, cols, rows, err = await asyncio.to_thread(
+            eng.guardrail_and_execute, sql, allow_staging_ddl=allow_stg
+        )
+        exec_ms = round((time.perf_counter() - t0) * 1000, 1)
+        sql = safe_sql
+
+        with _METRICS_LOCK:
+            _TELEMETRY["total_queries"] += 1
+            _TELEMETRY["total_exec_ms"] += exec_ms
+            if not ok:
+                _TELEMETRY["failed_queries"] += 1
+
+        if not ok:
+            err_clean = strip_ansi(err)
+            yield step(f"SQL/EXPLAIN error: {err_clean}")
+            if attempt <= req.max_retries:
+                user_msg = (
+                    f"Original Question: {clean_question}\n"
+                    f"Your SQL failed with error: {sanitize_error_text(err_clean)}\n"
+                    "Fix the DuckDB SQL (never use FORMAT('FM999...', ...), use ROUND(val,2); for table/schema questions query information_schema.tables) and return valid JSON."
                 )
-                if not chat_resp or "0 row" not in chat_resp.lower():
-                    chat_resp = empty_notice
-            else:
-                # The model only ever describes what the query WILL compute (it never sees
-                # rows). This local reader states the actual finding from the rows already on
-                # screen — arithmetic on this machine, so nothing extra leaves it.
-                fact = interpret_results(clean_question, cols, rows)
-                if fact:
-                    labelled = f"Computed locally: {fact}"
-                    chat_resp = f"{chat_resp.strip()}\n\n{labelled}" if chat_resp.strip() else labelled
-                if not chat_resp:
-                    chat_resp = "Query generated and executed locally in DuckDB. View the results in the table below."
+                continue
+            if re.search(r"\b(how many tables|list tables|tables in|current database)\b", clean_question, re.I):
+                fb_sql = (
+                    "SELECT COUNT(*) AS table_count FROM information_schema.tables "
+                    "WHERE table_catalog = 'prod' AND table_schema = 'main' AND table_type = 'BASE TABLE'"
+                    if eng._has_prod
+                    else "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = 'main'"
+                )
+                ok_fb, safe_fb, cols_fb, rows_fb, _ = await asyncio.to_thread(eng.guardrail_and_execute, fb_sql)
+                if ok_fb:
+                    sql, cols, rows, mode = safe_fb, cols_fb, rows_fb, "HYBRID"
+                    chat_resp = "Here is the exact table count from DuckDB's read-only metadata catalog:"
+                    break
+            chat_resp = (
+                f"Why the query didn't run: {err_clean}. "
+                "Workaround: Check the exact table/column names in the Schema panel and try again."
+            )
+            mode = "CHAT_ONLY"
+            break
 
-        has_sql_data = mode in ("HYBRID", "SQL_ONLY")
-        chart_payload = (
-            build_chart_from_results(cols, rows, title=clean_question[:64])
-            if has_sql_data and rows and wants_chart(clean_question)
-            else None
+        yield step(f"Executed DuckDB query in {exec_ms} ms -> {len(rows)} row(s)")
+        auth.record_audit(
+            "query_executed",
+            actor=user,
+            ip_address=client_ip,
+            detail=(
+                f"mode={mode} rows={len(rows)} tables={','.join(_sql_tables(sql))[:200]} "
+                f"sql_sha256={hashlib.sha256(sql.encode('utf-8', 'replace')).hexdigest()[:16]}"
+            ),
         )
-        summary = f"{len(rows)} row(s) returned" if has_sql_data else ""
-        sessions.record_turn(
-            session_id=req.session_id,
-            turn_index=turn_index,
-            user_prompt=clean_question,
-            assistant_answer=chat_resp,
-            mode=mode,
-            executed_provider=last_exec.get("executed_provider", ""),
-            executed_model=last_exec.get("executed_model", ""),
-            fallback_reason=last_exec.get("fallback_reason"),
-            sql=sql if has_sql_data else "",
-            result_summary=summary,
-            thinking_steps=steps,
+
+        if req.critic_enabled:
+            yield step(f"Critic ({critic_spec}) verifying SQL & results…")
+            c_sys = (
+                "You are a Power BI, DBMS & SQL Verification Critic. Verify if the SQL answers the user's question and matches the live schema/dates.\n"
+                'Reply ONLY JSON: {"verdict":"ACCEPT"|"RETRY","critique":"short reason","fix":"complete corrected DuckDB SELECT SQL query if RETRY else empty string"}'
+            )
+            c_usr = (
+                f"Question: {clean_question}\n"
+                f"SQL: {sql}\n"
+                f"Schema (schema-only; no data values are available to any LLM):\n{eng.schema_ddl()}"
+            )
+            try:
+                c_res = await generate_with_failover(
+                    critic_spec, c_sys, c_usr, max_tokens=min(max_tokens, 1024), purpose="critic",
+                )
+                c_obj = _parse_json_response(c_res["text"])
+                if str(c_obj.get("verdict", "ACCEPT")).upper() == "RETRY" and attempt <= req.max_retries:
+                    fix_hint = c_obj.get("fix") or c_obj.get("critique") or "Fix SQL filters."
+                    if isinstance(c_obj.get("fix"), str) and re.match(r"^\s*(SELECT|WITH)\b", c_obj["fix"], re.I):
+                        critic_fix_sql = c_obj["fix"].strip()
+                    yield step(f"Critic ({c_res['executed_spec']}) flagged RETRY: {fix_hint}")
+                    user_msg = (
+                        f"Original Question: {clean_question}\nSQL: {sql}\nCritic Feedback: {fix_hint}\n"
+                        "You MUST return mode='HYBRID' with a valid corrected DuckDB SELECT query in 'sql' (do NOT drop to CHAT_ONLY)."
+                    )
+                    continue
+                yield step(f"Critic ({c_res['executed_spec']}) verdict: ACCEPT")
+            except Exception as c_exc:
+                yield step(f"Critic skipped: {c_exc}")
+        break
+
+    if mode == "HYBRID":
+        if not rows:
+            empty_notice = (
+                "0 row(s) returned from DuckDB. The dates, categories, or IDs you filtered on "
+                "may fall outside the loaded data — check the exact column names in the Schema "
+                "panel, or widen the date range."
+            )
+            if not chat_resp or "0 row" not in chat_resp.lower():
+                chat_resp = empty_notice
+        else:
+            fact = await asyncio.to_thread(interpret_results, clean_question, cols, rows)
+            if fact:
+                labelled = f"Computed locally: {fact}"
+                chat_resp = f"{chat_resp.strip()}\n\n{labelled}" if chat_resp.strip() else labelled
+            if not chat_resp:
+                chat_resp = "Query generated and executed locally in DuckDB. View the results in the table below."
+
+    has_sql_data = mode in ("HYBRID", "SQL_ONLY")
+    chart_payload = (
+        build_chart_from_results(cols, rows, title=clean_question[:64])
+        if has_sql_data and rows and wants_chart(clean_question)
+        else None
+    )
+    summary = f"{len(rows)} row(s) returned" if has_sql_data else ""
+    sessions.record_turn(
+        session_id=req.session_id,
+        turn_index=turn_index,
+        user_prompt=clean_question,
+        assistant_answer=chat_resp,
+        mode=mode,
+        executed_provider=last_exec.get("executed_provider", ""),
+        executed_model=last_exec.get("executed_model", ""),
+        fallback_reason=last_exec.get("fallback_reason"),
+        sql=sql if has_sql_data else "",
+        result_summary=summary,
+        thinking_steps=steps,
+        user_id=uid,
+    )
+    yield sse("result", {
+        "turn_index": turn_index,
+        "mode": mode,
+        "chat_response": chat_resp,
+        "sql": sql if has_sql_data else "",
+        "columns": cols if has_sql_data else [],
+        "rows": rows if has_sql_data else [],
+        "row_count": len(rows) if has_sql_data else 0,
+        "chart": chart_payload,
+        "exec_ms": exec_ms,
+        "executed_provider": last_exec.get("executed_provider", ""),
+        "executed_model": last_exec.get("executed_model", ""),
+        "executed_spec": last_exec.get("executed_spec", primary),
+        "used_fallback": last_exec.get("used_fallback", False),
+        "fallback_reason": last_exec.get("fallback_reason"),
+        "thinking_steps": steps,
+    })
+
+
+async def chat(req: ChatRequest):
+    """Direct-callable chat entry point (for Python unit tests); HTTP route wraps auth & rate limit."""
+    return StreamingResponse(
+        _run_chat_stream(req, user=None),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.post("/api/chat")
+async def api_chat(req: ChatRequest, request: Request, user: dict[str, Any] = Depends(get_current_user)):
+    _enforce_rate_limit(f"chat:{user['id']}", limit=60, window_seconds=60)
+    return StreamingResponse(
+        _run_chat_stream(req, user=user, client_ip=_client_ip(request)),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Auth & Enterprise User Management API
+# ---------------------------------------------------------------------------
+class BootstrapRequest(BaseModel):
+    username: str
+    password: str
+    display_name: str = "Organization Admin"
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+    totp_code: str = ""
+
+
+class CreateUserRequest(BaseModel):
+    username: str
+    password: str
+    role: str = "analyst"
+    display_name: str = ""
+
+
+class UpdateUserRequest(BaseModel):
+    role: str | None = None
+    is_active: bool | None = None
+    display_name: str | None = None
+    scope: dict[str, Any] | None = None
+
+
+class MfaCodeRequest(BaseModel):
+    code: str = ""
+
+
+class MfaDisableRequest(BaseModel):
+    password: str
+    code: str = ""
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class AdminResetPasswordRequest(BaseModel):
+    new_password: str
+    must_change: bool = True
+
+
+def _set_auth_cookie(response: Response, token: str, request: Request) -> None:
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(
+        key=auth.SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        max_age=auth.TOKEN_TTL_SECONDS,
+        path="/",
+    )
+
+
+@app.get("/api/health")
+async def api_health():
+    return {"status": "ok", "uptime_seconds": round(time.monotonic() - _STARTED_AT, 1)}
+
+
+@app.get("/api/ready")
+async def api_ready():
+    ws = workspaces.stats()
+    return {
+        "ready": True,
+        "shared_databases": ws["shared_databases"],
+        "active_workspaces": ws["active_workspaces"],
+        "rate_limit_backend": "sqlite",
+    }
+
+
+@app.get("/api/auth/status")
+async def api_auth_status(request: Request):
+    tok, api_key = _extract_auth_token(request)
+    user = auth.verify_api_key(api_key) if api_key else (auth.verify_token(tok) if tok else None)
+    return {
+        "authenticated": bool(user),
+        "needs_setup": auth.user_count() == 0,
+        "sso_enabled": sso.OidcSettings.from_env().enabled,
+        "sso_label": os.environ.get("SSO_LABEL", "Single sign-on"),
+        "user": user,
+    }
+
+
+@app.post("/api/auth/bootstrap")
+async def api_auth_bootstrap(payload: BootstrapRequest, request: Request, response: Response):
+    _enforce_rate_limit(f"bootstrap:{_client_ip(request)}", limit=10, window_seconds=60)
+    # An internet-facing instance must never allow the first visitor to claim admin.
+    client_host = (request.client.host if request.client else "") or ""
+    open_bootstrap = os.environ.get("ALLOW_OPEN_BOOTSTRAP", "0").strip() in ("1", "true", "yes")
+    if not open_bootstrap and client_host not in ("127.0.0.1", "::1"):
+        raise HTTPException(
+            403,
+            "Bootstrap is restricted to loopback. Set AUTH_ADMIN_PASSWORD or ALLOW_OPEN_BOOTSTRAP=1.",
         )
-        yield sse("result", {
-            "turn_index": turn_index,
-            "mode": mode,
-            "chat_response": chat_resp,
-            "sql": sql if has_sql_data else "",
-            "columns": cols if has_sql_data else [],
-            "rows": rows if has_sql_data else [],
-            "row_count": len(rows) if has_sql_data else 0,
-            "chart": chart_payload,
-            "exec_ms": exec_ms,
-            "executed_provider": last_exec.get("executed_provider", ""),
-            "executed_model": last_exec.get("executed_model", ""),
-            "executed_spec": last_exec.get("executed_spec", primary),
-            "used_fallback": last_exec.get("used_fallback", False),
-            "fallback_reason": last_exec.get("fallback_reason"),
-            "thinking_steps": steps,
-        })
-
-    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    try:
+        user = auth.bootstrap_admin(
+            username=payload.username,
+            password=payload.password,
+            display_name=payload.display_name,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    tok = auth.issue_token(user)
+    _set_auth_cookie(response, tok, request)
+    auth.record_audit("auth_bootstrap", actor=user, ip_address=_client_ip(request), detail="Initialized admin account")
+    return {"ok": True, "user": user, "token": tok}
 
 
-@app.get("/")
-async def index():
-    return FileResponse(STATIC_DIR / "index.html")
+@app.post("/api/auth/login")
+async def api_auth_login(payload: LoginRequest, request: Request, response: Response):
+    ip = _client_ip(request)
+    _enforce_rate_limit(f"login:{ip}:{payload.username.lower()}", limit=15, window_seconds=60)
+    user = auth.authenticate_user(payload.username, payload.password)
+    if not user:
+        auth.record_audit("auth_login_failed", ip_address=ip, detail=f"username={payload.username[:32]}", ok=False)
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+    if user.get("totp_enabled"):
+        if not payload.totp_code.strip():
+            raise HTTPException(
+                status_code=401,
+                detail="Multi-factor authentication code required.",
+                headers={"X-MFA-Required": "1"},
+            )
+        if not auth.verify_user_totp(str(user["id"]), payload.totp_code):
+            auth.record_audit(
+                "auth_mfa_failed", actor=user, ip_address=ip, detail="invalid TOTP code", ok=False
+            )
+            raise HTTPException(status_code=401, detail="Invalid or expired authenticator code.")
+    tok = auth.issue_token(user)
+    _set_auth_cookie(response, tok, request)
+    auth.record_audit("auth_login", actor=user, ip_address=ip, detail="Login successful")
+    return {"ok": True, "user": user, "token": tok}
 
 
-@app.get("/api/catalog")
-async def get_catalog():
-    return {"models": CATALOG_MODELS, "settings": get_public_settings()}
-
-@app.get("/api/telemetry")
-async def get_telemetry():
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request, response: Response):
+    tok, _ = _extract_auth_token(request)
+    if tok:
+        auth.revoke_token(tok)
+    response.delete_cookie(auth.SESSION_COOKIE_NAME, path="/")
     return {"ok": True}
 
 
+@app.get("/api/users")
+async def api_list_users(user: dict[str, Any] = Depends(require_roles("admin"))):
+    return {"users": auth.list_users()}
+
+
+@app.post("/api/users")
+async def api_create_user(payload: CreateUserRequest, request: Request, actor: dict[str, Any] = Depends(require_roles("admin"))):
+    try:
+        created = auth.create_user(
+            username=payload.username,
+            password=payload.password,
+            role=payload.role,
+            display_name=payload.display_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    auth.record_audit("user_created", actor=actor, ip_address=_client_ip(request), detail=f"user={created['username']} role={created['role']}")
+    return {"user": created}
+
+
+@app.patch("/api/users/{user_id}")
+async def api_update_user(user_id: str, payload: UpdateUserRequest, request: Request, actor: dict[str, Any] = Depends(require_roles("admin"))):
+    try:
+        updated = auth.update_user(
+            user_id,
+            role=payload.role,
+            is_active=payload.is_active,
+            display_name=payload.display_name,
+            scope=payload.scope,
+        )
+    except KeyError:
+        raise HTTPException(404, "User not found")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    auth.record_audit(
+        "user_updated", actor=actor, ip_address=_client_ip(request),
+        detail=(
+            f"target={updated['username']} role={updated['role']} active={updated['is_active']} "
+            f"scope={rls.describe_policies(rls.normalize_policies(updated.get('scope') or {})) or 'all'}"
+        ),
+    )
+    return {"user": updated}
+
+
+@app.post("/api/users/{user_id}/password")
+async def api_admin_reset_password(
+    user_id: str,
+    payload: AdminResetPasswordRequest,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles("admin")),
+):
+    try:
+        auth.set_password(user_id, payload.new_password, must_change=payload.must_change)
+    except KeyError:
+        raise HTTPException(404, "User not found")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    auth.record_audit(
+        "password_reset", actor=actor, ip_address=_client_ip(request),
+        detail=f"target_id={user_id} forced_change={payload.must_change}",
+    )
+    return {"ok": True}
+
+
+@app.post("/api/users/{user_id}/mfa/reset")
+async def api_admin_reset_mfa(
+    user_id: str,
+    request: Request,
+    actor: dict[str, Any] = Depends(require_roles("admin")),
+):
+    try:
+        auth.reset_mfa(user_id)
+    except KeyError:
+        raise HTTPException(404, "User not found")
+    auth.record_audit("mfa_reset", actor=actor, ip_address=_client_ip(request), detail=f"target_id={user_id}")
+    return {"ok": True}
+
+
+@app.post("/api/auth/mfa/enroll")
+async def api_mfa_enroll(request: Request, user: dict[str, Any] = Depends(get_current_user)):
+    _enforce_rate_limit(f"mfa:{user['id']}", limit=10, window_seconds=60)
+    issuer = os.environ.get("MFA_ISSUER", "SQL Analytics Console")
+    enrollment = auth.start_mfa_enrollment(str(user["id"]), issuer=issuer)
+    auth.record_audit("mfa_enroll_started", actor=user, ip_address=_client_ip(request))
+    return enrollment
+
+
+@app.post("/api/auth/mfa/activate")
+async def api_mfa_activate(
+    payload: MfaCodeRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    try:
+        auth.activate_mfa(str(user["id"]), payload.code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    auth.record_audit("mfa_activated", actor=user, ip_address=_client_ip(request))
+    return {"ok": True, "totp_enabled": True}
+
+
+@app.post("/api/auth/mfa/disable")
+async def api_mfa_disable(
+    payload: MfaDisableRequest,
+    request: Request,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    try:
+        auth.disable_mfa(str(user["id"]), payload.password, payload.code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    auth.record_audit("mfa_disabled", actor=user, ip_address=_client_ip(request))
+    return {"ok": True, "totp_enabled": False}
+
+
+@app.post("/api/auth/password")
+async def api_change_password(
+    payload: ChangePasswordRequest,
+    request: Request,
+    response: Response,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    _enforce_rate_limit(f"password:{user['id']}", limit=5, window_seconds=300)
+    try:
+        auth.change_password(str(user["id"]), payload.current_password, payload.new_password)
+    except ValueError as exc:
+        auth.record_audit("password_change_failed", actor=user, ip_address=_client_ip(request), ok=False)
+        raise HTTPException(400, str(exc))
+    refreshed = auth.get_user(str(user["id"])) or user
+    tok = auth.issue_token(refreshed)
+    _set_auth_cookie(response, tok, request)
+    auth.record_audit("password_changed", actor=user, ip_address=_client_ip(request))
+    return {"ok": True, "user": refreshed, "token": tok}
+
+
+@app.get("/api/auth/sso/login")
+async def api_sso_login(request: Request):
+    settings = sso.OidcSettings.from_env()
+    if not settings.enabled:
+        raise HTTPException(404, "Single sign-on is not configured.")
+    try:
+        doc = await sso.discovery(settings)
+    except sso.SsoError as exc:
+        logger.warning("sso discovery failed", extra={"event": "sso_error", "path": str(exc)})
+        raise HTTPException(502, "Identity provider discovery failed.")
+    state = sso.new_state()
+    nonce = sso.new_state()
+    verifier, challenge = sso.new_pkce_pair()
+    state_store.save_oidc_state(state, sso.state_payload(state, nonce, verifier))
+    return RedirectResponse(sso.build_authorize_url(settings, doc, state, nonce, challenge), status_code=302)
+
+
+@app.get("/api/auth/sso/callback")
+async def api_sso_callback(request: Request, code: str = "", state: str = ""):
+    settings = sso.OidcSettings.from_env()
+    if not settings.enabled:
+        raise HTTPException(404, "Single sign-on is not configured.")
+    payload = sso.parse_state_payload(state_store.pop_oidc_state(state))
+    if not payload or not code:
+        return RedirectResponse("/?sso_error=invalid_state", status_code=302)
+    try:
+        doc = await sso.discovery(settings)
+        tokens = await sso.exchange_code(settings, doc, code, payload["verifier"])
+        claims = sso.verify_id_token(settings, doc, tokens["id_token"], payload["nonce"])
+        identity = sso.claims_to_user(claims, settings)
+        user = auth.upsert_sso_user(identity["username"], identity["display_name"], identity["role"])
+    except sso.SsoError as exc:
+        logger.warning("sso callback failed", extra={"event": "sso_error", "path": str(exc)[:200]})
+        return RedirectResponse("/?sso_error=login_failed", status_code=302)
+    response = RedirectResponse("/", status_code=302)
+    _set_auth_cookie(response, auth.issue_token(user), request)
+    auth.record_audit("auth_login_sso", actor=user, ip_address=_client_ip(request), detail="OIDC login")
+    return response
+
+
+@app.post("/api/auth/api-keys")
+async def api_create_api_key(payload: dict[str, Any], request: Request, user: dict[str, Any] = Depends(require_roles("admin", "analyst"))):
+    name = str(payload.get("name", "cli"))
+    res = auth.create_api_key(user["id"], name=name)
+    auth.record_audit("api_key_created", actor=user, ip_address=_client_ip(request), detail=f"key_prefix={res['prefix']}")
+    return res
+
+
+@app.get("/api/audit")
+async def api_audit(limit: int = 100, actor: dict[str, Any] = Depends(require_roles("admin"))):
+    leaks = []
+    if memory_logger.LEAK_INCIDENTS_LOG.exists():
+        try:
+            lines = memory_logger.LEAK_INCIDENTS_LOG.read_text(encoding="utf-8").splitlines()[-50:]
+            leaks = [json.loads(line) for line in reversed(lines) if line.strip()]
+        except Exception:
+            pass
+    return {"security_events": auth.list_audit(limit=limit), "leak_incidents": leaks}
+
+
+# ---------------------------------------------------------------------------
+# Console Endpoints (Authenticated + RBAC + Isolated Workspaces)
+# ---------------------------------------------------------------------------
+@app.get("/")
+async def index():
+    idx = STATIC_DIR / "index.html"
+    if not idx.exists():
+        raise HTTPException(404, "Frontend bundle missing.")
+    return FileResponse(idx)
+
+
+@app.get("/api/catalog")
+async def get_catalog(user: dict[str, Any] = Depends(get_current_user)):
+    eng = _resolve_engine(user)
+    pub = get_public_settings()
+    if user["role"] != "admin":
+        pub.pop("gemini_key_masked", None)
+        pub.pop("groq_key_masked", None)
+        pub.pop("openrouter_key_masked", None)
+    return {
+        "models": CATALOG_MODELS,
+        "settings": pub,
+        "has_retail_schema": eng.has_retail_schema(),
+        "user": user,
+    }
+
+
+@app.get("/api/telemetry")
+async def get_telemetry(user: dict[str, Any] = Depends(require_roles("admin", "analyst"))):
+    with _METRICS_LOCK:
+        tq = _TELEMETRY["total_queries"]
+        fq = _TELEMETRY["failed_queries"]
+        avg_ms = round(_TELEMETRY["total_exec_ms"] / tq, 2) if tq else 0.0
+    leak_count = 0
+    if memory_logger.LEAK_INCIDENTS_LOG.exists():
+        try:
+            leak_count = sum(1 for ln in memory_logger.LEAK_INCIDENTS_LOG.read_text(encoding="utf-8").splitlines() if ln.strip())
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "uptime_seconds": round(time.monotonic() - _STARTED_AT, 1),
+        "workspaces": workspaces.stats(),
+        "queries": {"total": tq, "failed": fq, "avg_exec_ms": avg_ms},
+        "blocked_leak_incidents": leak_count,
+        "provider_cooldowns": get_cooldowns_snapshot(),
+    }
+
+
 @app.get("/api/settings")
-async def api_get_settings():
+async def api_get_settings(user: dict[str, Any] = Depends(require_roles("admin"))):
     return get_public_settings()
 
 
 @app.post("/api/settings")
-async def api_save_settings(updates: dict[str, Any]):
-    return save_settings(updates)
+async def api_save_settings(updates: dict[str, Any], request: Request, user: dict[str, Any] = Depends(require_roles("admin"))):
+    try:
+        saved = save_settings(updates)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    auth.record_audit("settings_updated", actor=user, ip_address=_client_ip(request), detail="Updated provider/model settings")
+    return saved
 
 
 @app.post("/api/settings/test-all")
-async def api_test_all():
+async def api_test_all(user: dict[str, Any] = Depends(require_roles("admin"))):
     return {"results": await test_all_providers()}
 
 
 @app.post("/api/session/clear")
-async def api_clear_session(payload: dict[str, Any]):
+async def api_clear_session(payload: dict[str, Any], user: dict[str, Any] = Depends(get_current_user)):
     sid = str(payload.get("session_id", "default"))
-    sessions.clear(sid)
-    _LAST_RECONCILE_FP.pop(sid, None)
+    uid = str(user["id"])
+    sessions.clear(sid, user_id=uid)
+    for k in [k for k in list(_LAST_RECONCILE_FP.keys()) if k[0] == uid and k[1] == sid]:
+        _LAST_RECONCILE_FP.pop(k, None)
     return {"ok": True}
 
 
 @app.get("/api/databases")
-async def api_databases():
-    return {"databases": db_engine.list_summary(), "staging": db_engine.list_staging_summary(), "schema": db_engine.schema}
+async def api_databases(user: dict[str, Any] = Depends(get_current_user)):
+    eng = _resolve_engine(user)
+    return {
+        "databases": eng.list_summary(),
+        "staging": eng.list_staging_summary(),
+        "schema": eng.schema,
+        "has_retail_schema": eng.has_retail_schema(),
+    }
+
+
+async def _read_upload_bounded(f: UploadFile, max_bytes: int | None = None) -> bytes:
+    if max_bytes is None:
+        max_bytes = MAX_UPLOAD_BYTES
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await f.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(413, f"File '{f.filename}' exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB).")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @app.post("/api/databases/upload")
-async def api_upload_db(files: list[UploadFile] = File(...)):
+async def api_upload_db(
+    request: Request,
+    files: list[UploadFile] = File(...),
+    user: dict[str, Any] = Depends(require_roles("admin")),
+):
+    eng = _resolve_engine(user)
     for f in files:
         if not f.filename:
             continue
@@ -729,50 +1469,74 @@ async def api_upload_db(files: list[UploadFile] = File(...)):
         ext = Path(name).suffix.lower()
         if ext not in SUPPORTED_EXTS:
             raise HTTPException(400, f"Unsupported file: {name}")
-        raw_bytes = await f.read()
-        if ext in (".xlsx", ".xls", ".tsv"):
-            ingest_file_to_staging(db_engine, raw_bytes, name)
-        else:
-            dest = UPLOADS_DIR / name
-            if dest.exists():
-                dest = UPLOADS_DIR / f"{Path(name).stem}_{int(time.time() * 1000)}{ext}"
-            dest.write_bytes(raw_bytes)
-            db_engine.attach_file(dest, display_name=name)
-    return {"databases": db_engine.list_summary(), "schema": db_engine.schema, "staging": db_engine.list_staging_summary()}
+        raw_bytes = await _read_upload_bounded(f)
+        if not raw_bytes:
+            raise HTTPException(400, f"Uploaded file '{name}' is empty.")
+        dest = UPLOADS_DIR / name
+        if dest.exists():
+            dest = UPLOADS_DIR / f"{Path(name).stem}_{int(time.time() * 1000)}{ext}"
+        dest.write_bytes(raw_bytes)
+        try:
+            await asyncio.to_thread(workspaces.attach_shared_file, dest, display_name=name)
+            await asyncio.to_thread(db_engine.attach_file, dest, display_name=name)
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            raise HTTPException(400, f"Failed to attach '{name}': {exc}")
+        auth.record_audit("db_attached", actor=user, ip_address=_client_ip(request), detail=f"file={name}")
+    return {"databases": eng.list_summary(), "schema": eng.schema, "staging": eng.list_staging_summary()}
 
 
 @app.get("/api/staging")
-async def api_list_staging():
-    return {"staging": db_engine.list_staging_summary()}
+async def api_list_staging(user: dict[str, Any] = Depends(get_current_user)):
+    eng = _resolve_engine(user)
+    return {"staging": eng.list_staging_summary()}
 
 
 @app.post("/api/staging/upload")
-async def api_upload_staging(files: list[UploadFile] = File(...)):
-    """Ingest Excel/CSV/TSV reports locally into staging.<table> (zero raw rows sent to LLM)."""
+async def api_upload_staging(
+    files: list[UploadFile] = File(...),
+    user: dict[str, Any] = Depends(require_roles("admin", "analyst")),
+):
+    """Ingest Excel/CSV/TSV reports locally into user's isolated staging.<table> (zero raw rows sent to LLM)."""
+    _enforce_rate_limit(f"upload:{user['id']}", limit=30, window_seconds=60)
+    eng = _resolve_engine(user)
     loaded = []
     for f in files:
         if not f.filename:
             continue
         name = Path(f.filename).name
-        raw_bytes = await f.read()
-        info = ingest_file_to_staging(db_engine, raw_bytes, name)
-        tbl = list(db_engine.staging_tables.keys())[-1]
+        ext = Path(name).suffix.lower()
+        if ext not in (".xlsx", ".xls", ".csv", ".tsv"):
+            raise HTTPException(400, f"Unsupported staging report format '{ext}'. Use .xlsx, .xls, .csv, or .tsv.")
+        raw_bytes = await _read_upload_bounded(f)
+        try:
+            info = await asyncio.to_thread(ingest_file_to_staging, eng, raw_bytes, name)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        except Exception as exc:
+            raise HTTPException(400, f"Failed to parse '{name}': {exc}")
+        tbl = list(eng.staging_tables.keys())[-1]
         loaded.append({"filename": name, "table": f"staging.{tbl}", "table_name": tbl, "row_count": info["row_count"], "columns": info["columns"]})
-    return {"loaded": loaded, "staging": db_engine.list_staging_summary(), "schema": db_engine.schema}
+    return {"loaded": loaded, "staging": eng.list_staging_summary(), "schema": eng.schema}
 
 
 @app.get("/api/staging/{table_name}/inspect")
 async def api_inspect_staging(
     table_name: str,
-    offset: int = Query(0, ge=0),
-    limit: int = Query(2000, ge=1, le=5000),
+    offset: int = 0,
+    limit: int = 2000,
+    user: dict[str, Any] = Depends(get_current_user),
 ):
+    if offset < 0 or limit < 1 or limit > 5000:
+        raise HTTPException(400, "Invalid pagination bounds.")
+    eng = _resolve_engine(user)
     safe_tbl = re.sub(r"[^a-zA-Z0-9_]", "_", table_name).strip("_")
-    if safe_tbl not in db_engine.staging_tables:
+    if safe_tbl not in eng.staging_tables:
         raise HTTPException(404, f"Staged table staging.{table_name} not found")
-    info = db_engine.staging_tables[safe_tbl]
+    info = eng.staging_tables[safe_tbl]
     total_rows = int(info.get("row_count", 0))
-    ok, _, cols, rows, err = db_engine.guardrail_and_execute(
+    ok, _, cols, rows, err = await asyncio.to_thread(
+        eng.guardrail_and_execute,
         f'SELECT * FROM staging."{safe_tbl}" LIMIT {limit} OFFSET {offset}',
         max_rows=limit,
     )
@@ -792,68 +1556,112 @@ async def api_inspect_staging(
 
 
 @app.post("/api/staging/{table_name}/promote")
-async def api_promote_staging(table_name: str, payload: dict[str, Any] | None = None):
+async def api_promote_staging(
+    table_name: str,
+    payload: dict[str, Any] | None = None,
+    user: dict[str, Any] = Depends(require_roles("admin", "analyst")),
+):
+    eng = _resolve_engine(user)
     target = (payload or {}).get("target_table")
     try:
-        info = db_engine.promote_to_staging(table_name, target_table=target)
+        info = await asyncio.to_thread(eng.promote_to_staging, table_name, target_table=target)
     except KeyError:
         raise HTTPException(404, f"Uploaded doc staging.{table_name} not found")
-    return {"ok": True, "info": info, "staging": db_engine.list_staging_summary(), "schema": db_engine.schema}
+    return {"ok": True, "info": info, "staging": eng.list_staging_summary(), "schema": eng.schema}
 
 
 @app.post("/api/staging/sql")
-async def api_staging_sql(payload: dict[str, Any]):
+async def api_staging_sql(
+    payload: dict[str, Any],
+    request: Request,
+    user: dict[str, Any] = Depends(require_roles("admin", "analyst")),
+):
+    _enforce_rate_limit(f"sql:{user['id']}", limit=90, window_seconds=60)
+    eng = _resolve_engine(user)
     sql = str(payload.get("sql", "")).strip()
     if not sql:
         raise HTTPException(400, "SQL is required")
-    ok, safe_sql, cols, rows, err = db_engine.guardrail_and_execute(sql, allow_staging_ddl=True)
+    t0 = time.perf_counter()
+    ok, safe_sql, cols, rows, err = await asyncio.to_thread(eng.guardrail_and_execute, sql, allow_staging_ddl=True)
+    exec_ms = round((time.perf_counter() - t0) * 1000, 1)
+    with _METRICS_LOCK:
+        _TELEMETRY["total_queries"] += 1
+        _TELEMETRY["total_exec_ms"] += exec_ms
+        if not ok:
+            _TELEMETRY["failed_queries"] += 1
     if not ok:
+        auth.record_audit(
+            "query_failed", actor=user, ip_address=_client_ip(request),
+            detail=f"tables={','.join(_sql_tables(sql))[:200]}", ok=False,
+        )
         raise HTTPException(400, err)
+    auth.record_audit(
+        "query_executed",
+        actor=user,
+        ip_address=_client_ip(request),
+        detail=(
+            f"mode=SQL rows={len(rows)} tables={','.join(_sql_tables(safe_sql))[:200]} "
+            f"sql_sha256={hashlib.sha256(safe_sql.encode('utf-8', 'replace')).hexdigest()[:16]}"
+        ),
+    )
     return {
         "ok": True,
         "sql": safe_sql,
         "columns": cols,
         "rows": rows,
-        "staging": db_engine.list_staging_summary(),
-        "schema": db_engine.schema,
+        "staging": eng.list_staging_summary(),
+        "schema": eng.schema,
     }
 
 
 @app.post("/api/ds/predict")
-async def api_ds_predict(payload: dict[str, Any]):
+async def api_ds_predict(
+    payload: dict[str, Any],
+    user: dict[str, Any] = Depends(require_roles("admin", "analyst")),
+):
+    _enforce_rate_limit(f"ds:{user['id']}", limit=30, window_seconds=60)
+    eng = _resolve_engine(user)
     prompt = str(payload.get("prompt", "Predict next 14 days of net_sales")).strip()
     src = payload.get("source_table")
-    res = run_ds_pipeline(db_engine, prompt, source_table=src)
+    res = await asyncio.to_thread(run_ds_pipeline, eng, prompt, source_table=src)
     if not res.get("ok"):
         raise HTTPException(400, res.get("error", "DS pipeline failed"))
-    res["staging"] = db_engine.list_staging_summary()
+    res["staging"] = eng.list_staging_summary()
     return res
 
 
 @app.delete("/api/staging/{table_name}")
-async def api_delete_staging(table_name: str):
+async def api_delete_staging(table_name: str, user: dict[str, Any] = Depends(require_roles("admin", "analyst"))):
+    eng = _resolve_engine(user)
     try:
-        db_engine.drop_staging_table(table_name)
+        eng.drop_staging_table(table_name)
     except KeyError:
         raise HTTPException(404, f"Staged table {table_name} not found")
-    return {"staging": db_engine.list_staging_summary(), "schema": db_engine.schema}
+    return {"staging": eng.list_staging_summary(), "schema": eng.schema}
 
 
 @app.delete("/api/staging")
-async def api_clear_staging():
-    db_engine.clear_staging_tables()
-    return {"staging": db_engine.list_staging_summary(), "schema": db_engine.schema}
+async def api_clear_staging(user: dict[str, Any] = Depends(require_roles("admin", "analyst"))):
+    eng = _resolve_engine(user)
+    eng.clear_staging_tables()
+    return {"staging": eng.list_staging_summary(), "schema": eng.schema}
 
 
 @app.delete("/api/databases/{db_id}")
-async def api_delete_db(db_id: str):
+async def api_delete_db(db_id: str, request: Request, user: dict[str, Any] = Depends(require_roles("admin"))):
+    eng = _resolve_engine(user)
     try:
-        db_engine.remove_db(db_id)
+        workspaces.remove_shared_db(db_id)
+        if db_id in db_engine.databases:
+            db_engine.remove_db(db_id)
     except KeyError:
         raise HTTPException(404, f"Database {db_id} not found")
-    return {"databases": db_engine.list_summary(), "schema": db_engine.schema}
+    auth.record_audit("db_removed", actor=user, ip_address=_client_ip(request), detail=f"db_id={db_id}")
+    return {"databases": eng.list_summary(), "schema": eng.schema}
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=False)
+    host = os.environ.get("BIND_HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run("app:app", host=host, port=port, reload=False)

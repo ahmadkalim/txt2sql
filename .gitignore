@@ -8,47 +8,44 @@ venv/
 env/
 ENV/
 
-# Environment variables (never commit!)
+# Environment variables & local secrets (never commit!)
 .env
 .env.local
 .env.*
 *.env
+settings.json
 
-# Data files
+# Data files & uploaded databases
 data/
 *.duckdb
+*.duckdb.wal
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
+uploads/
 
-# Logs
+# Logs & runtime state
 logs/
 *.log
 
-# Uploads and statics
-uploads/
-static/
-
 # Session and cache
 .sessions/
-__pycache__/
 .coverage
 
 # pytest
 .pytest_cache/
 htmlcov/
 
-# AI model outputs
+# AI model QA outputs
 _qa/
 
 # SSE temporary files
 *.sse
 
-# PowerBI/Office files
+# Office files
 *.xlsx
 *.xls
-
-# Docker
-.dockerignore
 
 # Jupyter
 .ipynb_checkpoints/
@@ -59,4 +56,11 @@ _qa/
 
 # OS
 .DS_Store
-```
+
+# Runtime state (SQLite WAL) — never commit
+console_state.db
+console_state.db-wal
+console_state.db-shm
+runtime_state.db
+runtime_state.db-wal
+runtime_state.db-shm

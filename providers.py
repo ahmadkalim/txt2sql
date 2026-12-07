@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from dotenv import load_dotenv
@@ -25,6 +27,11 @@ ENV_PATH = BASE_DIR / ".env"
 CONFIG_PATH = BASE_DIR / "settings.json"
 load_dotenv(ENV_PATH, override=False)
 
+_ORIG_ASYNC_CLIENT = httpx.AsyncClient
+_SHARED_CLIENT: httpx.AsyncClient | None = None
+_SETTINGS_LOCK = threading.RLock()
+_COOLDOWN_LOCK = threading.RLock()
+
 CATALOG_MODELS: list[dict[str, Any]] = [
     {"spec": "auto", "provider": "auto", "model": "auto", "label": "Auto (Smart Local + Cloud Router)", "tier": "auto"},
     {"spec": "gemini:gemini-2.5-flash", "provider": "gemini", "model": "gemini-2.5-flash", "label": "Gemini 2.5 Flash (Cloud Primary)", "tier": "cloud"},
@@ -36,7 +43,6 @@ CATALOG_MODELS: list[dict[str, Any]] = [
     {"spec": "ollama:qwen3.5:4b", "provider": "ollama", "model": "qwen3.5:4b", "label": "Local Ollama: qwen3.5:4b (Local)", "tier": "local"},
 ]
 
-# Safe pre-flight input+prompt token caps per provider (prevents HTTP 413)
 PROVIDER_TOKEN_CAPS: dict[str, int] = {
     "gemini": 120000,
     "groq": 5500,
@@ -44,14 +50,36 @@ PROVIDER_TOKEN_CAPS: dict[str, int] = {
     "ollama": 7500,
 }
 
-# Providers that are OUTSIDE the user's machine: they must NEVER receive database data.
 CLOUD_PROVIDERS = {"gemini", "groq", "openrouter"}
-
 ZERO_DATA_FIREWALL_MSG = leak_guard.LEAK_BLOCK_MESSAGE
 
-# Health-check payload is intentionally static: no schema, no DB metadata, no data.
 HEALTH_PING_SYSTEM = "Reply with OK."
 HEALTH_PING_USER = "ping"
+
+
+class _ClientScope:
+    """Reuses a pooled AsyncClient in production while respecting `patch('providers.httpx.AsyncClient')` in tests."""
+
+    def __init__(self, timeout: float = 45.0) -> None:
+        self.timeout = timeout
+        self._transient: httpx.AsyncClient | None = None
+
+    async def __aenter__(self) -> httpx.AsyncClient:
+        global _SHARED_CLIENT
+        if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
+            self._transient = httpx.AsyncClient(timeout=self.timeout)
+            return await self._transient.__aenter__()
+        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+            _SHARED_CLIENT = _ORIG_ASYNC_CLIENT(
+                timeout=self.timeout,
+                limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+            )
+        return _SHARED_CLIENT
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        if self._transient is not None:
+            return await self._transient.__aexit__(*exc)
+        return False
 
 
 def _assert_zero_data_egress(
@@ -62,19 +90,7 @@ def _assert_zero_data_egress(
     model: str = "",
     purpose: str = "chat",
 ) -> dict[str, Any]:
-    """Strict pre-flight validator for cloud providers.
-
-    Cloud LLMs are schema-only SQL generators: they may receive instructions, SQL, and schema
-    text, never database rows, query results, row counts, or pasted tabular data in any format
-    (TSV/CSV, markdown/pipe tables, DuckDB result boxes, JSON record dumps, `col: value`
-    blocks). The whole payload (system + user) is classified by `leak_guard.classify_payload()`.
-
-    On a blocking verdict the attempt is written to `logs/leak_incidents.jsonl` and a
-    PermissionError is raised, which aborts the entire failover chain: a leaking payload is
-    never retried against another provider and never reaches httpx.
-
-    Returns the classification (also for local providers, as verdict "local").
-    """
+    """Strict pre-flight validator for cloud providers."""
     if prov not in CLOUD_PROVIDERS:
         return {"verdict": "local", "blocking": False, "findings": [], "reasons": []}
     verdict = leak_guard.classify_payload(system, user)
@@ -84,15 +100,19 @@ def _assert_zero_data_egress(
             system=system, user=user,
         )
         err = PermissionError(ZERO_DATA_FIREWALL_MSG)
-        # Carry the findings so the caller can record them in the egress audit trail too.
         err.leak_findings = verdict["findings"]  # type: ignore[attr-defined]
         raise err
     return verdict
 
 
-# Temporary cooldown (seconds) for providers returning 429 / 404 / 413 / empty response
 _COOLDOWN_UNTIL: dict[str, float] = {}
 COOLDOWN_SECONDS = 25.0
+
+
+def get_cooldowns_snapshot() -> dict[str, float]:
+    now = time.time()
+    with _COOLDOWN_LOCK:
+        return {k: round(v - now, 1) for k, v in _COOLDOWN_UNTIL.items() if v > now}
 
 
 def estimate_tokens(text: str) -> int:
@@ -118,28 +138,37 @@ def mask_key(val: str) -> str:
     return f"{val[:6]}...{val[-4:]}"
 
 
+def _validate_ollama_url(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    parsed = urlparse(u)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Invalid Ollama Base URL: must be http:// or https:// with host.")
+    return u
+
+
 def load_settings() -> dict[str, Any]:
-    load_dotenv(ENV_PATH, override=False)
-    defaults = {
-        "primary_model": os.environ.get("DEFAULT_PRIMARY_MODEL", "gemini:gemini-2.5-flash"),
-        "critic_model": os.environ.get("DEFAULT_GROQ_MODEL", "groq:openai/gpt-oss-120b"),
-        "critic_enabled": False,
-        "timezone": os.environ.get("APP_TIMEZONE", "Asia/Qatar"),
-        "ollama_base_url": os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
-        "gemini_model": "gemini-2.5-flash",
-        "groq_model": "openai/gpt-oss-120b",
-        "openrouter_model": "openrouter/free",
-        "local_fallback_1": "qwen2.5-coder:3b",
-        "local_fallback_2": "qwen3.5:4b",
-        "max_output_tokens": 2048,
-    }
-    if CONFIG_PATH.exists():
-        try:
-            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            defaults.update({k: v for k, v in saved.items() if v is not None})
-        except Exception:
-            pass
-    return defaults
+    with _SETTINGS_LOCK:
+        load_dotenv(ENV_PATH, override=False)
+        defaults = {
+            "primary_model": os.environ.get("DEFAULT_PRIMARY_MODEL", "gemini:gemini-2.5-flash"),
+            "critic_model": os.environ.get("DEFAULT_GROQ_MODEL", "groq:openai/gpt-oss-120b"),
+            "critic_enabled": False,
+            "timezone": os.environ.get("APP_TIMEZONE", "Asia/Qatar"),
+            "ollama_base_url": os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+            "gemini_model": "gemini-2.5-flash",
+            "groq_model": "openai/gpt-oss-120b",
+            "openrouter_model": "openrouter/free",
+            "local_fallback_1": "qwen2.5-coder:3b",
+            "local_fallback_2": "qwen3.5:4b",
+            "max_output_tokens": 2048,
+        }
+        if CONFIG_PATH.exists():
+            try:
+                saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                defaults.update({k: v for k, v in saved.items() if v is not None})
+            except Exception:
+                pass
+        return defaults
 
 
 def get_public_settings() -> dict[str, Any]:
@@ -156,33 +185,65 @@ def get_public_settings() -> dict[str, Any]:
     return s
 
 
-def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
-    s = load_settings()
-    key_map = {
-        "gemini_api_key": "GEMINI_API_KEY",
-        "groq_api_key": "GROQ_API_KEY",
-        "openrouter_api_key": "OPENROUTER_API_KEY",
-        "ollama_base_url": "OLLAMA_BASE_URL",
-    }
-    for k, env_name in key_map.items():
-        val = updates.pop(k, None)
-        if isinstance(val, str) and val.strip() and "..." not in val:
-            os.environ[env_name] = val.strip()
+def _upsert_env_file(path: Path, updates: dict[str, str]) -> None:
+    """Update specific keys in `.env` while preserving all existing comments and custom vars."""
+    existing_lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    seen: set[str] = set()
+    out_lines: list[str] = []
+    for ln in existing_lines:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#") or "=" not in ln:
+            out_lines.append(ln)
+            continue
+        k, _ = ln.split("=", 1)
+        k_clean = k.strip()
+        if k_clean in updates:
+            out_lines.append(f"{k_clean}={updates[k_clean]}")
+            seen.add(k_clean)
+        else:
+            out_lines.append(ln)
     for k, v in updates.items():
-        if v is not None:
-            s[k] = v
-    CONFIG_PATH.write_text(json.dumps(s, indent=2), encoding="utf-8")
+        if k not in seen:
+            out_lines.append(f"{k}={v}")
+    path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
-    # Persist .env cleanly
-    env_lines = [
-        f"GEMINI_API_KEY={os.environ.get('GEMINI_API_KEY', '')}",
-        f"GROQ_API_KEY={os.environ.get('GROQ_API_KEY', '')}",
-        f"OPENROUTER_API_KEY={os.environ.get('OPENROUTER_API_KEY', '')}",
-        f"OLLAMA_BASE_URL={os.environ.get('OLLAMA_BASE_URL', 'http://127.0.0.1:11434')}",
-        f"APP_TIMEZONE={s.get('timezone', 'Asia/Qatar')}",
-    ]
-    ENV_PATH.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
-    return get_public_settings()
+
+def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    with _SETTINGS_LOCK:
+        s = load_settings()
+        work = dict(updates)
+        if "ollama_base_url" in work and isinstance(work["ollama_base_url"], str) and work["ollama_base_url"].strip():
+            work["ollama_base_url"] = _validate_ollama_url(work["ollama_base_url"])
+
+        key_map = {
+            "gemini_api_key": "GEMINI_API_KEY",
+            "groq_api_key": "GROQ_API_KEY",
+            "openrouter_api_key": "OPENROUTER_API_KEY",
+            "ollama_base_url": "OLLAMA_BASE_URL",
+        }
+        for k, env_name in key_map.items():
+            val = work.pop(k, None)
+            if isinstance(val, str) and val.strip() and "..." not in val:
+                os.environ[env_name] = val.strip()
+        allowed_settings = {
+            "primary_model", "critic_model", "critic_enabled", "timezone",
+            "ollama_base_url", "gemini_model", "groq_model", "openrouter_model",
+            "local_fallback_1", "local_fallback_2", "max_output_tokens",
+        }
+        for k, v in work.items():
+            if k in allowed_settings and v is not None:
+                s[k] = v
+        CONFIG_PATH.write_text(json.dumps(s, indent=2), encoding="utf-8")
+
+        env_updates = {
+            "GEMINI_API_KEY": os.environ.get("GEMINI_API_KEY", ""),
+            "GROQ_API_KEY": os.environ.get("GROQ_API_KEY", ""),
+            "OPENROUTER_API_KEY": os.environ.get("OPENROUTER_API_KEY", ""),
+            "OLLAMA_BASE_URL": os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+            "APP_TIMEZONE": str(s.get("timezone", "Asia/Qatar")),
+        }
+        _upsert_env_file(ENV_PATH, env_updates)
+        return get_public_settings()
 
 
 async def _call_single(
@@ -196,7 +257,6 @@ async def _call_single(
 ) -> tuple[str, str]:
     """Call exact provider:model. Returns (text, reasoning_note). Raises descriptive error on failure."""
     prov, model = parse_spec(spec)
-    # Zero-Data Privacy Firewall: validate BEFORE any HTTP request leaves the machine.
     try:
         verdict = _assert_zero_data_egress(prov, system, user, model=model, purpose=purpose)
     except PermissionError as exc:
@@ -211,18 +271,20 @@ async def _call_single(
         verdict=str(verdict.get("verdict", "clean")),
         detectors=[str(f.get("detector")) for f in verdict.get("findings", [])],
     )
-    async with httpx.AsyncClient(timeout=45.0) as client:
+    async with _ClientScope(timeout=45.0) as client:
         if prov == "gemini":
             key = os.environ.get("GEMINI_API_KEY", "")
             if not key:
                 raise RuntimeError("401 Invalid Key: GEMINI_API_KEY is not set")
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+            # Send API key in header instead of URL query string to avoid proxy/log exposure.
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
             payload = {
                 "systemInstruction": {"parts": [{"text": system}]},
                 "contents": [{"role": "user", "parts": [{"text": user}]}],
                 "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
             }
-            r = await client.post(url, json=payload)
+            r = await client.post(url, headers=headers, json=payload)
             if r.status_code == 429:
                 raise RuntimeError("429 Rate Limited (Gemini)")
             if r.status_code == 404:
@@ -254,7 +316,7 @@ async def _call_single(
                 "model": model,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 "temperature": temperature,
-                "max_tokens": max(max_tokens, 1024),  # ensure reasoning models also emit content
+                "max_tokens": max(max_tokens, 1024),
             }
             r = await client.post(f"{base}/chat/completions", headers=headers, json=payload)
             if r.status_code == 413:
@@ -270,7 +332,6 @@ async def _call_single(
             msg = r.json().get("choices", [{}])[0].get("message", {})
             return (msg.get("content") or "").strip(), (msg.get("reasoning") or "").strip()
 
-        # Local Ollama (standard /api/chat payload without unsupported top-level flags)
         ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
         payload = {
             "model": model,
@@ -281,7 +342,6 @@ async def _call_single(
         try:
             r = await client.post(f"{ollama_url}/api/chat", json=payload)
             if r.status_code == 400:
-                # Retry once with minimal payload in case a specific model rejects options
                 minimal = {
                     "model": model,
                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -350,6 +410,7 @@ async def generate_with_failover(
     max_tokens: int = 2048,
     task_hint: dict[str, Any] | None = None,
     purpose: str = "chat",
+    _retry_after_clear: bool = False,
 ) -> dict[str, Any]:
     """Call primary_spec first (respecting cooldowns and pre-flight token caps); fail over cleanly."""
     settings = load_settings()
@@ -360,7 +421,8 @@ async def generate_with_failover(
     est_tokens = estimate_tokens(f"{system}\n{user}")
 
     for idx, spec in enumerate(chain):
-        until = _COOLDOWN_UNTIL.get(spec, 0.0)
+        with _COOLDOWN_LOCK:
+            until = _COOLDOWN_UNTIL.get(spec, 0.0)
         if until > now_ts:
             rem = round(until - now_ts, 1)
             failures.append(f"{spec}: cooldown ({rem}s remaining)")
@@ -394,7 +456,6 @@ async def generate_with_failover(
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
         except PermissionError:
-            # ZERO-DATA FIREWALL: never forward the same payload to another cloud provider.
             log_llm_exchange(
                 provider=prov, model=model, system=system, user=user,
                 cloud=prov in CLOUD_PROVIDERS, ok=False, blocked=True,
@@ -409,15 +470,19 @@ async def generate_with_failover(
                 latency_ms=round((time.perf_counter() - t0) * 1000, 1), purpose=purpose,
             )
             if any(code in err_s for code in ("429", "404", "413", "Empty response")):
-                _COOLDOWN_UNTIL[spec] = time.time() + COOLDOWN_SECONDS
+                with _COOLDOWN_LOCK:
+                    _COOLDOWN_UNTIL[spec] = time.time() + COOLDOWN_SECONDS
             failures.append(f"{spec}: {err_s}")
 
-    if not tried_any and _COOLDOWN_UNTIL:
-        _COOLDOWN_UNTIL.clear()
-        return await generate_with_failover(
-            primary_spec, system, user, temperature=temperature, max_tokens=max_tokens,
-            task_hint=task_hint, purpose=purpose,
-        )
+    if not tried_any and not _retry_after_clear:
+        with _COOLDOWN_LOCK:
+            had_cd = bool(_COOLDOWN_UNTIL)
+            _COOLDOWN_UNTIL.clear()
+        if had_cd:
+            return await generate_with_failover(
+                primary_spec, system, user, temperature=temperature, max_tokens=max_tokens,
+                task_hint=task_hint, purpose=purpose, _retry_after_clear=True,
+            )
     raise RuntimeError("All providers in failover chain failed: " + " | ".join(failures))
 
 
@@ -446,7 +511,6 @@ async def test_all_providers() -> list[dict[str, Any]]:
                 status = "Connected" if ok else f"Model '{model}' not pulled"
                 results.append({"provider": prov, "model": model, "ok": ok, "status": status, "latency_ms": round((time.perf_counter() - t0) * 1000, 1)})
             else:
-                # Static health ping only: zero schema, zero DB metadata, zero data.
                 txt, _ = await _call_single(
                     spec, HEALTH_PING_SYSTEM, HEALTH_PING_USER, max_tokens=32, purpose="health",
                 )

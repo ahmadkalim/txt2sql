@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+__pycache__
+logs
+uploads
+_qa
+*.duckdb
+*.db
+*.sqlite
+settings.json

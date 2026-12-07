@@ -1352,9 +1352,11 @@ class ForecastInsightAndAuditTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             io_dir = Path(tmp)
+            # Full transcripts are opt-in (AUDIT_STORE_PROMPTS=1); the default stores
+            # lengths and digests only. This test covers the opt-in transcript mode.
             with patch.object(memory_logger, "LLM_IO_DIR", io_dir), patch.object(
                 providers, "_call_single", fake_call
-            ):
+            ), patch.dict("os.environ", {"AUDIT_STORE_PROMPTS": "1"}):
                 asyncio.run(
                     providers.generate_with_failover(
                         "gemini:gemini-2.5-flash", "SYSTEM PROMPT", "Question: top 3 products",
@@ -1363,7 +1365,7 @@ class ForecastInsightAndAuditTests(unittest.TestCase):
                 )
                 files = sorted(io_dir.glob("llm_io_*.jsonl"))
                 self.assertEqual(len(files), 1)
-                records = [_json.loads(l) for l in files[0].read_text(encoding="utf-8").splitlines() if l.strip()]
+                records = [_json.loads(line) for line in files[0].read_text(encoding="utf-8").splitlines() if line.strip()]
                 memory_logger.log_llm_exchange(
                     provider="gemini", model="gemini-2.5-flash",
                     system="sys", user="key AIzaSyD-EXAMPLEKEY012345678901234567",
@@ -1372,6 +1374,7 @@ class ForecastInsightAndAuditTests(unittest.TestCase):
                 raw = files[0].read_text(encoding="utf-8")
 
         self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["prompts_stored"])
         self.assertEqual(records[0]["system_prompt"], "SYSTEM PROMPT")
         self.assertEqual(records[0]["user_prompt"], "Question: top 3 products")
         self.assertIn("CHAT_ONLY", records[0]["response_text"])
@@ -1552,6 +1555,79 @@ class LeakGuardTests(unittest.TestCase):
         # Ordinary questions with numbers stay clean.
         q = leak_guard.classify_payload("", "top 3 products in 2026 for region North, ordered by net sales")
         self.assertEqual(q["verdict"], "clean")
+
+
+class AntiRepetitionAndComparisonChartTests(unittest.TestCase):
+    def test_month_comparison_never_hijacked_by_ds_and_chart_pivots_categories(self):
+        from ds_pipeline import build_chart_from_results, is_ds_prediction_request
+
+        q = "compare the net sales of june and net sales of july for each day and find the difference how the sales performed for both the months in the coinciding dates and plot the graph for it"
+        self.assertFalse(is_ds_prediction_request(q))
+
+        from ds_pipeline import is_ds_followup_request
+        fake_hist = [{"executed_model": "ds_pipeline_ols", "user_prompt": "predict the sales for the next month"}]
+        self.assertFalse(is_ds_followup_request("Compare the net sales of June and July for each day with their difference and plot the graph", fake_hist))
+        self.assertTrue(is_ds_followup_request("next two months", fake_hist))
+
+        # Long-format categorical result (sale_date, net_sales, month_name) auto-pivots into 2 series
+        cols = ["sale_date", "total_net_sales", "month_name"]
+        rows = [
+            ["2026-06-04", 100.0, "June"],
+            ["2026-06-05", 120.0, "June"],
+            ["2026-07-04", 130.0, "July"],
+            ["2026-07-05", 140.0, "July"],
+        ]
+        chart = build_chart_from_results(cols, rows, title="June vs July")
+        self.assertIsNotNone(chart)
+        self.assertEqual([s["name"] for s in chart["series"]], ["June", "July"])
+
+    def test_consecutive_identical_sql_is_penalized(self):
+        from unittest.mock import patch
+        import app as v2_app
+
+        sid = "test_anti_repeat"
+        v2_app.sessions.clear(sid)
+        step = {"n": 0}
+
+        async def fake_failover(primary_spec, system, user, **kwargs):
+            step["n"] += 1
+            if step["n"] == 1:
+                return LiveDBAndCriticTests()._mock_res({"mode": "HYBRID", "sql": "SELECT 1 AS a", "chat_response": "First."})
+            if step["n"] == 2:
+                # Model repeats identical SQL on a new prompt -> app must penalize & retry
+                return LiveDBAndCriticTests()._mock_res({"mode": "HYBRID", "sql": "SELECT 1 AS a", "chat_response": "Repeated."})
+            return LiveDBAndCriticTests()._mock_res({"mode": "HYBRID", "sql": "SELECT 2 AS b", "chat_response": "Updated."})
+
+        with patch.object(v2_app, "generate_with_failover", side_effect=fake_failover):
+            r1 = LiveDBAndCriticTests()._collect_sse_result(
+                v2_app.chat(v2_app.ChatRequest(question="first question", session_id=sid))
+            )
+            self.assertEqual(r1["rows"], [[1]])
+
+            r2 = LiveDBAndCriticTests()._collect_sse_result(
+                v2_app.chat(v2_app.ChatRequest(question="now give me something else", session_id=sid))
+            )
+            self.assertEqual(r2["rows"], [[2]])
+            self.assertEqual(step["n"], 3)
+
+        v2_app.sessions.clear(sid)
+
+    def test_two_way_picks_net_sales_over_days_count(self):
+        from result_interpreter import interpret_results
+
+        cols = ["day_type", "days_count", "total_net_sales", "avg_daily_net_sales", "total_receipts"]
+        rows = [
+            ["Weekend", 52, 1437963.01, 27653.13, 1466.0],
+            ["Weekday", 128, 3442260.82, 26892.66, 3534.0],
+        ]
+        s_tot = interpret_results("weekend vs weekday total for net sales?", cols, rows)
+        self.assertIn("total_net_sales:", s_tot)
+        self.assertIn("1.44M", s_tot)
+        self.assertIn("3.44M", s_tot)
+
+        s_avg = interpret_results("weekend vs weekday average daily net sales", cols, rows)
+        self.assertIn("avg_daily_net_sales:", s_avg)
+        self.assertIn("27.7k", s_avg)
 
 
 if __name__ == "__main__":

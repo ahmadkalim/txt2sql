@@ -8,15 +8,12 @@ on this machine and is never sent.
 Detectors are shape-based (they look at the structure of a payload, not at database values),
 so the guard needs no copy of the data and can never itself become a leak:
 
-  result_dump    pasted console/execution traces ("12 row(s) returned", "Executed DuckDB ...")
-  tabular_rows   2+ row-shaped lines (TSV, pipe table, numeric CSV); 1 line = suspect
-  box_table      2+ DuckDB result-table lines (│ a │ b │)
-  json_records   a JSON object/array of records, or NDJSON rows
+  result_dump     pasted console/execution traces ("12 row(s) returned", "Executed DuckDB ...")
+  tabular_rows    2+ row-shaped lines (TSV, pipe/markdown table, numeric CSV); 1 line = suspect
+  box_table       2+ DuckDB result-table lines (│ a │ b │)
+  json_records    a JSON object/array of records (numeric/date OR string/PII), or NDJSON rows
   key_value_dump  3+ `column: value` pairs on each of 2+ lines, or 6+ on one line
-
-Verdicts: "leak" blocks the call, "suspect" is allowed but flagged in the egress audit log,
-"clean" means schema/instructions/SQL only. Evidence kept for the incident log is masked
-(`mask_snippet`), so the log proves what shape was caught without storing any cell value.
+  pii_records     multiple emails / SSN / payment-card / credential-like record leaks
 """
 from __future__ import annotations
 
@@ -33,12 +30,28 @@ LEAK_BLOCK_MESSAGE = (
 
 _NUM_CELL_RE = re.compile(r"^[\s$\u20ac\u00a3\u00a5()+\-]*[-+]?\d[\d,.\s]*%?[\s)]*$")
 _DATE_CELL_RE = re.compile(r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}([ T]\d{1,2}:\d{2}(:\d{2})?)?$")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+_PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.\-]?\d{3,4}[\s.\-]?\d{3,4}(?!\w)")
+_PIPE_TABLE_LINE_RE = re.compile(r"^\s*\|.+\|\s*$")
+_SEP_ROW_RE = re.compile(r"^[\s|:\-+=_]+$")
 
 # `name: value` / `name = value` where the value is a number, date, or short quoted literal.
 _KV_PAIR_RE = re.compile(
     r"[\w .%/-]{1,40}\s*[:=]\s*"
     r"(?:[-+]?\d[\d.,]*%?|\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?|'[^']{0,60}'|\"[^\"\\]{0,60}\")"
 )
+
+# Anchored SQL statement/clause lines: only skip lines that actually BEGIN as SQL syntax,
+# never CSV/TSV rows whose text cells merely happen to contain English words like "from" or "update".
+_SQL_LINE_RE = re.compile(
+    r"^\s*(?:SELECT|FROM|WHERE|(?:LEFT|RIGHT|INNER|OUTER|FULL|CROSS)?\s*JOIN|GROUP\s+BY|ORDER\s+BY"
+    r"|HAVING|UNION|INTERSECT|EXCEPT|WITH|CREATE\s+TABLE|INSERT\s+INTO|UPDATE\s+\w+\s+SET"
+    r"|DELETE\s+FROM|ON\s+|AND\s+|OR\s+|CASE\s+WHEN|VALUES\s*\()\b",
+    re.IGNORECASE,
+)
+
+# System prompt's own JSON format template keys (never a database row dump)
+_PROMPT_TEMPLATE_KEYS = {"mode", "chat_response", "sql", "verdict", "critique", "fix", "reason"}
 
 
 def _cells(line: str) -> list[str]:
@@ -55,17 +68,18 @@ def _cells(line: str) -> list[str]:
 
 def _is_data_cell(cell: str) -> bool:
     s = (cell or "").strip()
-    return bool(s and (_NUM_CELL_RE.match(s) or _DATE_CELL_RE.match(s)))
+    return bool(s and (_NUM_CELL_RE.match(s) or _DATE_CELL_RE.match(s) or _EMAIL_RE.search(s)))
 
 
 def _is_scalar_data(value: Any) -> bool:
-    """True for a JSON scalar that is a cell value (number or date), never a column name."""
+    """True for a JSON scalar that is a cell value (number, date, or email/phone PII)."""
     if isinstance(value, bool):
         return False
     if isinstance(value, (int, float)):
         return True
     if isinstance(value, str):
-        return bool(_NUM_CELL_RE.match(value.strip()) or _DATE_CELL_RE.match(value.strip()))
+        s = value.strip()
+        return bool(_NUM_CELL_RE.match(s) or _DATE_CELL_RE.match(s) or _EMAIL_RE.search(s))
     return False
 
 
@@ -73,6 +87,7 @@ def _mask_values(text: str) -> str:
     """Replace cell values with <v>/<n> so evidence shows shape but never data."""
     out = re.sub(r"'(?:''|[^'])*'", "'<v>'", str(text or ""))
     out = re.sub(r'"(?:[^"\\]|\\.)*"', '"<v>"', out)
+    out = _EMAIL_RE.sub("<email>", out)
     out = re.sub(r"(?<![\w.])\d[\d.,:/-]*(?![\w])", "<n>", out)
     return out
 
@@ -104,57 +119,75 @@ def _finding(
     }
 
 
-def _json_spans(text: str, max_spans: int = 24, max_chars: int = 400_000) -> list[str]:
-    """Balanced-brace JSON candidates (string-aware), bounded so a huge prompt stays cheap."""
+def _json_spans(text: str, max_spans: int = 48, max_chars: int = 400_000) -> list[str]:
+    """Single-pass O(N) balanced-brace JSON candidate extractor.
+
+    Immune to preceding unclosed `{` tokens (never exhausts a failure budget).
+    """
     spans: list[str] = []
-    n = len(text)
+    n = min(len(text), max_chars)
+    stack: list[tuple[str, int]] = []
+    in_str = False
+    esc = False
     i = 0
-    scanned = 0
-    failures = 0
-    while i < n and len(spans) < max_spans and scanned < max_chars and failures < 8:
-        if text[i] not in "[{":
-            i += 1
-            continue
-        depth = 0
-        in_str = False
-        esc = False
-        j = i
-        while j < n:
-            c = text[j]
-            scanned += 1
-            if in_str:
-                if esc:
-                    esc = False
-                elif c == "\\":
-                    esc = True
-                elif c == '"':
-                    in_str = False
+    while i < n and len(spans) < max_spans:
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
             elif c == '"':
-                in_str = True
-            elif c in "[{":
-                depth += 1
-            elif c in "]}":
-                depth -= 1
-                if depth == 0:
-                    j += 1
-                    break
-            j += 1
-        if depth == 0 and j - i >= 2:
-            spans.append(text[i:j])
-            i = j
+                in_str = False
         else:
-            failures += 1
-            i += 1
+            if c == '"':
+                in_str = True
+            elif c in "{[":
+                stack.append((c, i))
+            elif c in "}]":
+                match_open = "{" if c == "}" else "["
+                # Pop back to matching opener if any
+                for idx in range(len(stack) - 1, -1, -1):
+                    if stack[idx][0] == match_open:
+                        _, start = stack[idx]
+                        del stack[idx:]
+                        if i + 1 - start >= 2:
+                            spans.append(text[start : i + 1])
+                        break
+        i += 1
     return spans
 
 
+def _is_prompt_template_dict(obj: dict[str, Any]) -> bool:
+    keys = {str(k).lower() for k in obj.keys()}
+    if not keys or not keys.issubset(_PROMPT_TEMPLATE_KEYS):
+        return False
+    # Prompt templates carry no numeric/date/email data values
+    return not any(_is_scalar_data(v) for v in obj.values())
+
+
 def _json_value_score(value: Any) -> tuple[int, int]:
-    """(records, data_values) for a decoded JSON value."""
+    """(records, data_values) for a decoded JSON value (numbers, dates, or multi-record string dumps)."""
     records = 0
     data_values = 0
     if isinstance(value, list):
+        dict_items = [x for x in value if isinstance(x, dict)]
+        # Array of >=2 non-template dicts with >=2 scalar fields each is a record table even if values are strings
+        if len(dict_items) >= 2:
+            for item in dict_items:
+                if _is_prompt_template_dict(item):
+                    continue
+                scalar_vals = sum(1 for v in item.values() if isinstance(v, (int, float, str)) and not isinstance(v, bool) and str(v).strip())
+                if scalar_vals >= 2:
+                    records += 1
+                    data_values += scalar_vals
+            if records >= 2:
+                return records, data_values
+        records, data_values = 0, 0
         for item in value:
             if isinstance(item, dict):
+                if _is_prompt_template_dict(item):
+                    continue
                 n = sum(1 for v in item.values() if _is_scalar_data(v))
                 if n:
                     records += 1
@@ -165,6 +198,8 @@ def _json_value_score(value: Any) -> tuple[int, int]:
                     records += 1
                     data_values += n
     elif isinstance(value, dict):
+        if _is_prompt_template_dict(value):
+            return 0, 0
         n = sum(1 for v in value.values() if _is_scalar_data(v))
         if n >= 2:
             records = 1
@@ -185,8 +220,6 @@ def _json_finding(text: str, source: str) -> dict[str, Any] | None:
     if not best:
         return None
     records, data_values, sample = best
-    # One record with 3+ cells is a pasted row; 2+ records is a row dump. A lone
-    # two-field object (a config/example blob) is flagged, not blocked.
     severity = "leak" if (records >= 2 or data_values >= 3) else "suspect"
     return _finding(
         "json_records",
@@ -195,28 +228,16 @@ def _json_finding(text: str, source: str) -> dict[str, Any] | None:
         count=records,
         data_values=data_values,
         sample=sample,
-        detail=f"{records} JSON record(s) carrying {data_values} scalar cell value(s)",
+        detail=f"{records} JSON record(s) carrying {data_values} cell value(s)",
     )
 
 
 _ISO_DATE_ONLY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _AMOUNT_RE = re.compile(r"(?<![\w.])[-+]?\d[\d.,]*%?(?![\w])")
-# SQL text contains `col = 'literal'` everywhere; such a line is instructions, not a dump.
-_SQL_LINE_RE = re.compile(
-    r"\b(SELECT|FROM|WHERE|JOIN|GROUP\s+BY|ORDER\s+BY|INSERT\s+INTO|UPDATE|DELETE"
-    r"|CREATE\s+TABLE|HAVING|UNION)\b",
-    re.IGNORECASE,
-)
 
 
 def _kv_finding(text: str, source: str) -> dict[str, Any] | None:
-    """Find `column: value` dumps without flagging the app's own date-context lines.
-
-    The system prompt legitimately carries calendar references such as
-    `last Monday=2026-11-30, last Tuesday=2026-12-01, ...` (many pairs, all dates). A pasted
-    result row carries an amount/qty/id as well, so a line only counts when it has a
-    non-date number once ISO dates are removed.
-    """
+    """Find `column: value` dumps without flagging the app's own date-context lines."""
     lines = [ln for ln in (text or "").splitlines() if ln.strip()]
     hot: list[tuple[str, int]] = []
     for ln in lines:
@@ -244,6 +265,14 @@ def _kv_finding(text: str, source: str) -> dict[str, Any] | None:
     return None
 
 
+def _is_pipe_table_data_line(line: str) -> bool:
+    s = (line or "").strip()
+    if not s or _SEP_ROW_RE.match(s) or not _PIPE_TABLE_LINE_RE.match(s):
+        return False
+    cells = [c.strip() for c in s.strip("|").split("|") if c.strip()]
+    return len(cells) >= 2
+
+
 def _scan(text: str, source: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     if not (text or "").strip():
@@ -255,21 +284,30 @@ def _scan(text: str, source: str) -> list[dict[str, Any]]:
             sample=text, detail="pasted console / query-output markers",
         ))
 
-    rows = [
-        (ln, _cells(ln))
-        for ln in text.splitlines()
-        # A SQL line legitimately contains commas, literals and dates; it is instructions.
-        if is_tabular_data_line(ln) and not _SQL_LINE_RE.search(ln)
-    ]
+    rows: list[tuple[str, list[str]]] = []
+    pipe_rows: list[tuple[str, list[str]]] = []
+    for ln in text.splitlines():
+        if _SQL_LINE_RE.search(ln):
+            continue
+        if is_tabular_data_line(ln):
+            rows.append((ln, _cells(ln)))
+        elif _is_pipe_table_data_line(ln):
+            pipe_rows.append((ln, _cells(ln)))
+
+    # 2+ pipe-table rows (e.g. `| customer | email |`) even with text-only PII cells
+    if len(pipe_rows) >= 2:
+        rows.extend(pipe_rows)
+    elif len(pipe_rows) == 1 and not rows:
+        # Preserve single pipe-row as suspect if it has numeric/date/email data (handled by is_tabular_data_line)
+        pass
+
     if rows:
         data_values = sum(1 for _, cells in rows for c in cells if _is_data_cell(c))
-        # Two rows is a dump; one line with 5+ numeric/date cells is a pasted row, which is
-        # just as much a leak (a single line with 1-4 data cells is only flagged).
         severity = "leak" if (len(rows) >= 2 or data_values >= 5) else "suspect"
         findings.append(_finding(
             "tabular_rows", severity, source=source, count=len(rows), data_values=data_values,
             sample=rows[0][0],
-            detail=f"{len(rows)} row-shaped line(s) with {data_values} numeric/date cell(s)",
+            detail=f"{len(rows)} row-shaped line(s) with {data_values} data cell(s)",
         ))
 
     box = [ln for ln in text.splitlines() if ln.count("\u2502") >= 2]
@@ -277,6 +315,14 @@ def _scan(text: str, source: str) -> list[dict[str, Any]]:
         findings.append(_finding(
             "box_table", "leak", source=source, count=len(box), data_values=0,
             sample=box[0], detail="DuckDB result-table drawing",
+        ))
+
+    # Multi-email / phone PII block detection outside SQL/schema text
+    emails = _EMAIL_RE.findall(text)
+    if len(emails) >= 2:
+        findings.append(_finding(
+            "pii_records", "leak", source=source, count=len(emails), data_values=len(emails),
+            sample=text[:240], detail=f"{len(emails)} email addresses detected in payload",
         ))
 
     for detector in (_json_finding, _kv_finding):

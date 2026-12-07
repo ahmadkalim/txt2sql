@@ -22,7 +22,7 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from db_engine import MultiDBEngine
+from db_engine import MultiDBEngine, quote_ident
 
 MONTH_MAP = {m.lower(): i for i, m in enumerate(calendar.month_name) if m}
 MONTH_MAP.update({m.lower(): i for i, m in enumerate(calendar.month_abbr) if m})
@@ -57,18 +57,16 @@ _DATE_PREFERENCE = ("sale_date", "sales_date", "date", "dt", "business_date", "r
 
 
 def is_ds_followup_request(text: str, history: list[dict[str, Any]] | None = None) -> bool:
-    """True when this turn is a horizon change on a forecast the assistant just produced.
-
-    Without this, a follow-up like "next two months" was answered by the SQL LLM as a
-    date-filtered SELECT, which returned 0 rows because the dates are in the future.
-    """
+    """True ONLY when this turn is an explicit horizon change on a forecast the assistant just produced."""
     if not history:
         return False
     last = history[-1]
     if str(last.get("executed_model") or "") != "ds_pipeline_ols":
         return False
     q = _normalise_word_numbers(text.lower())
-    return bool(re.search(r"\b(next|coming|following|another|for)\b[^.?!]{0,24}\b(day|week|month|quarter|year)s?\b", q))
+    if re.search(r"\b(compar\w*|difference|each\s+day|each\s+month|plot|graph|why|explain|show|list)\b", q):
+        return False
+    return bool(re.search(r"\b(?:next|coming|following|another|for\s+(?:the\s+)?next)\s+\d+\s+(day|week|month|quarter|year)s?\b", q))
 
 
 def is_growth_question(text: str) -> bool:
@@ -86,9 +84,9 @@ def is_growth_question(text: str) -> bool:
 
 def is_ds_prediction_request(text: str) -> bool:
     q = text.strip()
-    # Never hijack diagnostic, inspection, or SQL-aggregation follow-ups
+    # Never hijack diagnostic, inspection, comparison, or SQL-aggregation prompts
     if re.search(
-        r"\b(why\b|explain\b|wrong\b|low\b|show\s+all|list\s+all|by\s+month|from\s+staging\.|query\s+staging\.|inspect\b)",
+        r"\b(why\b|explain\b|wrong\b|low\b|show\s+all|list\s+all|by\s+month|from\s+staging\.|query\s+staging\.|inspect\b|compar\w*|coinciding|difference\b)",
         q,
         re.I,
     ):
@@ -105,7 +103,7 @@ def wants_chart(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def _is_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
 def _looks_temporal_name(name: str) -> bool:
@@ -195,6 +193,33 @@ def build_chart_from_results(
     if bounded and len(measures) - len(bounded) >= 1:
         measures = [c for c in measures if c not in bounded]
     measures = measures[:3]
+
+    # Auto-pivot when 1 measure + a low-cardinality category column (e.g., month_name = 'June' | 'July')
+    cat_cols = [c for c, k in text_cols if c != label_idx and 2 <= k <= 6]
+    if len(measures) == 1 and cat_cols:
+        cat_idx = cat_cols[0]
+        val_idx = measures[0]
+        cats = list(dict.fromkeys(str(r[cat_idx]) for r in rows if r[cat_idx] is not None))
+        pivoted: dict[str, dict[str, float | None]] = {}
+        for r in rows:
+            raw_lbl = r[label_idx]
+            lbl = _as_date_str(raw_lbl) or ("" if raw_lbl is None else str(raw_lbl))
+            cval = str(r[cat_idx]) if r[cat_idx] is not None else ""
+            v = round(float(r[val_idx]), 2) if (val_idx < len(r) and _is_num(r[val_idx])) else None
+            pivoted.setdefault(lbl, {})[cval] = v
+        labels = sorted(pivoted.keys()) if label_idx in col_dates else list(pivoted.keys())
+        series = [{"name": c, "data": [pivoted[label].get(c) for label in labels]} for c in cats]
+        x_key = cols[label_idx]
+        data_objs = [{x_key: label, **{s["name"]: s["data"][i] for s in series}} for i, label in enumerate(labels)]
+        return {
+            "type": "line" if label_idx in col_dates else prefer_type,
+            "title": title,
+            "xKey": x_key,
+            "x_label": x_key,
+            "labels": labels,
+            "series": series,
+            "data": data_objs,
+        }
 
     is_temporal = label_idx in col_dates
     ordered = rows
@@ -294,7 +319,6 @@ def _parse_forecast_window(request_text: str, last_actual_dt: date) -> tuple[int
     Returns (horizon_days_from_last_actual, filter_start_dt, filter_end_dt, chart_back_days).
     """
     q = _normalise_word_numbers(request_text.lower())
-    chart_back_days = 30
 
     # 1. Relative back-to-forward window: "from 10 days ago to 10 days in future" / "3 months back to 3 months forward"
     m_rel = re.search(
@@ -313,30 +337,40 @@ def _parse_forecast_window(request_text: str, last_actual_dt: date) -> tuple[int
         start_dt = today - timedelta(days=back_days)
         return horizon, start_dt, anchor_end, max(30, back_days)
 
-    # 2. Explicit calendar month: "March", "April next year", "March 2027"
-    month_pat = "|".join(sorted(MONTH_MAP.keys(), key=len, reverse=True))
-    m_cal = re.search(rf"\b({month_pat})\b(?:\s+(?:(next\s+year)|(\d{{4}})))?", q)
-    if m_cal and not re.search(r"\bnext\s+\d+", q):
-        mon = MONTH_MAP[m_cal.group(1)]
-        if m_cal.group(3):
-            yr = int(m_cal.group(3))
-        elif m_cal.group(2):
-            yr = last_actual_dt.year + 1
-        else:
-            yr = last_actual_dt.year if mon >= last_actual_dt.month else last_actual_dt.year + 1
-        last_dom = calendar.monthrange(yr, mon)[1]
-        t_start = date(yr, mon, 1)
-        t_end = date(yr, mon, last_dom)
-        horizon = min(400, max(1, (t_end - last_actual_dt).days))
-        return horizon, t_start, t_end, 30
-
-    # 3. Explicit numeric horizon: "next 14 days" / "for 6 weeks" / "12 months"
+    # 2. Explicit numeric horizon: "next 14 days" / "for 6 weeks" / "upcoming 7 days"
     m_next = re.search(r"\b(?:next|for|following|upcoming)\s+(\d+)\s+(day|week|month|quarter|year)s?\b", q)
     if m_next:
         n_val, unit = int(m_next.group(1)), m_next.group(2)
         days = n_val * {"day": 1, "week": 7, "month": 30, "quarter": 91, "year": 365}[unit]
         horizon = min(366, max(1, days))
         return horizon, last_actual_dt + timedelta(days=1), last_actual_dt + timedelta(days=horizon), max(30, min(90, horizon))
+
+    # 3. Explicit calendar month: "March", "April next year", "March 2027"
+    # Guard ambiguous English verbs ("may", "march") unless capitalized or in explicit month context.
+    month_pat = "|".join(sorted(MONTH_MAP.keys(), key=len, reverse=True))
+    m_cal = re.search(rf"\b({month_pat})\b(?:\s+(?:(next\s+year)|(\d{{4}})))?", q)
+    if m_cal and not re.search(r"\bnext\s+\d+", q):
+        mon_word = m_cal.group(1)
+        is_ambig = mon_word in ("may", "march")
+        has_ctx = bool(
+            m_cal.group(2)
+            or m_cal.group(3)
+            or re.search(rf"\b(?:in|for|during|of|through|until|month\s+of|next|this|coming)\s+{mon_word}\b", q)
+            or re.search(rf"\b{mon_word.capitalize()}\b", request_text)
+        )
+        if not is_ambig or has_ctx:
+            mon = MONTH_MAP[mon_word]
+            if m_cal.group(3):
+                yr = int(m_cal.group(3))
+            elif m_cal.group(2):
+                yr = last_actual_dt.year + 1
+            else:
+                yr = last_actual_dt.year if mon >= last_actual_dt.month else last_actual_dt.year + 1
+            last_dom = calendar.monthrange(yr, mon)[1]
+            t_start = date(yr, mon, 1)
+            t_end = date(yr, mon, last_dom)
+            horizon = min(400, max(1, (t_end - last_actual_dt).days))
+            return horizon, t_start, t_end, 30
 
     # 4. Bare periods: "next month", "next week", "next quarter", "this month", "a month ahead"
     m_unit = re.search(
@@ -785,17 +819,13 @@ CANDIDATE_ORDER = (MODEL_FLAT_7, MODEL_LEVEL_7, MODEL_LEVEL_28, MODEL_HOLT, MODE
 _LEVEL_WINDOW = {MODEL_FLAT_7: 7, MODEL_LEVEL_7: 7, MODEL_LEVEL_28: 28}
 
 
-def _forecast_band(pred: float, sigma: float, h: int) -> tuple[float, float]:
-    """95% interval widening with sqrt(h), kept inside a physically plausible range.
-
-    A noisy daily series (CV ~24%) gives 1.96*sigma*sqrt(h) larger than the forecast
-    itself at long horizons, which used to clip the lower bound to 0.00 and produce a
-    meaningless "0 to 61,371" interval. The half-width is therefore capped at 60% of the
-    point forecast, so the band stays positive and readable.
-    """
+def _forecast_band(pred: float, sigma: float, h: int, *, allow_negative: bool = False) -> tuple[float, float]:
+    """95% interval widening with sqrt(h), kept inside a physically plausible range."""
     band = 1.96 * sigma * min(math.sqrt(max(1, h)), 3.0)
-    band = min(band, max(0.0, pred) * 0.6)
-    return round(max(0.0, pred - band), 2), round(pred + band, 2)
+    scale_ref = abs(pred) if allow_negative else max(0.0, pred)
+    band = min(band, max(1.0 if allow_negative else 0.0, scale_ref * 0.6))
+    lo = pred - band if allow_negative else max(0.0, pred - band)
+    return round(lo, 2), round(pred + band, 2)
 
 
 def _fit_core(dates: list[date], values: list[float], horizon: int, model: str = MODEL_HOLT) -> dict[str, Any]:
@@ -807,25 +837,29 @@ def _fit_core(dates: list[date], values: list[float], horizon: int, model: str =
             "forecast": [], "lower": [], "upper": [], "sigma": 0.0, "params": {}, "outliers": 0,
         }
 
+    allow_negative = min(values) < 0.0
     factor = _weekday_factors(dates, values)
     clean, outliers = _despike(values)
     y_mean = sum(clean) / n if n else 0.0
 
-    if n < 14 or y_mean <= 0:
-        # Seasonal-naive fallback for very short histories
-        fitted = [round(max(0.0, y_mean * factor.get(d.weekday(), 1.0)), 2) for d in dates]
+    def _clamp(v: float) -> float:
+        return v if allow_negative else max(0.0, v)
+
+    if n < 14 or (not allow_negative and y_mean <= 0):
+        # Seasonal-naive fallback for very short histories or all-zero non-negative series
+        fitted = [round(_clamp(y_mean * factor.get(d.weekday(), 1.0)), 2) for d in dates]
         errors = [v - f for v, f in zip(values, fitted)]
         sigma = 1.4826 * _median([abs(e) for e in errors]) if errors else 0.0
         recent = sum(clean[-min(7, n):]) / min(7, n) if n else 0.0
         f_dates = [dates[-1] + timedelta(days=h) for h in range(1, horizon + 1)]
-        f_vals = [round(max(0.0, recent * factor.get(d.weekday(), 1.0)), 2) for d in f_dates]
+        f_vals = [round(_clamp(recent * factor.get(d.weekday(), 1.0)), 2) for d in f_dates]
         return {
             "model_name": MODEL_SHORT,
             "features": ["weekday_seasonal", "recent_level"],
             "fitted": fitted,
             "forecast_dates": f_dates,
             "forecast": f_vals,
-            "lower": [round(max(0.0, v - 1.96 * sigma), 2) for v in f_vals],
+            "lower": [round(v - 1.96 * sigma if allow_negative else max(0.0, v - 1.96 * sigma), 2) for v in f_vals],
             "upper": [round(v + 1.96 * sigma, 2) for v in f_vals],
             "sigma": round(sigma, 2),
             "params": {},
@@ -836,17 +870,14 @@ def _fit_core(dates: list[date], values: list[float], horizon: int, model: str =
     params: dict[str, float] = {}
 
     if model == MODEL_NAIVE:
-        # Same weekday last week, seasonally adjusted
         fitted = []
         for i, d in enumerate(dates):
             base = values[i - 7] if i >= 7 else y_mean
-            fitted.append(round(max(0.0, base), 2))
-        f_vals = [round(max(0.0, values[-7 + ((h - 1) % 7)] if n >= 7 else y_mean), 2) for h in range(1, horizon + 1)]
+            fitted.append(round(_clamp(base), 2))
+        f_vals = [round(_clamp(values[-7 + ((h - 1) % 7)] if n >= 7 else y_mean), 2) for h in range(1, horizon + 1)]
         features = ["weekday_seasonal", "lag_7"]
         name = MODEL_NAIVE
     elif model in _LEVEL_WINDOW:
-        # Robust trailing level x weekday factor. This is the honest choice when a
-        # series has no detectable trend: the forecast stays where the data is.
         window = _LEVEL_WINDOW[model]
         seasonal = model != MODEL_FLAT_7
         level = _trimmed_mean(clean[-min(window, n):])
@@ -855,33 +886,33 @@ def _fit_core(dates: list[date], values: list[float], horizon: int, model: str =
         for i, d in enumerate(dates):
             w = values[max(0, i - window + 1): i + 1] or [y_mean]
             lvl = _trimmed_mean(w)
-            fitted.append(round(max(0.0, lvl * (factor.get(d.weekday(), 1.0) if seasonal else 1.0)), 2))
+            fitted.append(round(_clamp(lvl * (factor.get(d.weekday(), 1.0) if seasonal else 1.0)), 2))
         f_vals = [
-            round(max(0.0, level * (factor.get(fdt.weekday(), 1.0) if seasonal else 1.0)), 2)
+            round(_clamp(level * (factor.get(fdt.weekday(), 1.0) if seasonal else 1.0)), 2)
             for fdt in f_dates
         ]
-        features = ([f"weekday_seasonal"] if seasonal else []) + [f"recent_level_{window}d"]
+        features = (["weekday_seasonal"] if seasonal else []) + [f"recent_level_{window}d"]
         name = model
     else:
-        # Damped trend on the weekday-deseasonalised series
         adjusted = [
             (clean[i] / factor.get(dates[i].weekday(), 1.0)) if factor.get(dates[i].weekday(), 1.0) > 0 else clean[i]
             for i in range(n)
         ]
         level, trend, _sse, fitted_adj, params = _fit_holt(adjusted)
         fitted = [
-            round(max(0.0, fitted_adj[i] * factor.get(dates[i].weekday(), 1.0)), 2)
+            round(_clamp(fitted_adj[i] * factor.get(dates[i].weekday(), 1.0)), 2)
             for i in range(n)
         ]
         phi = float(params.get("phi", 0.9))
-        cap = max(1.0, max(values) * 5.0)
+        cap = max(1.0, max(abs(v) for v in values) * 5.0)
+        lo_cap = -cap if allow_negative else 0.0
         cumulative = 0.0
         f_vals = []
         for h in range(1, horizon + 1):
             cumulative += phi ** h
             fdt = f_dates[h - 1]
             pred = (level + trend * cumulative) * factor.get(fdt.weekday(), 1.0)
-            f_vals.append(round(min(max(0.0, pred), cap), 2))
+            f_vals.append(round(min(max(lo_cap, pred), cap), 2))
         features = ["weekday_seasonal", "damped_level", "damped_trend"]
         name = MODEL_HOLT
 
@@ -889,9 +920,9 @@ def _fit_core(dates: list[date], values: list[float], horizon: int, model: str =
     sigma = math.sqrt(sum(e * e for e in errors) / n)
     robust_sigma = 1.4826 * _median([abs(e) for e in errors])
     if robust_sigma > 0:
-        sigma = min(sigma, robust_sigma * 2.0)  # keep intervals from exploding on a spike
+        sigma = min(sigma, robust_sigma * 2.0)
 
-    bands = [_forecast_band(v, sigma, h) for h, v in enumerate(f_vals, start=1)]
+    bands = [_forecast_band(v, sigma, h, allow_negative=allow_negative) for h, v in enumerate(f_vals, start=1)]
     return {
         "model_name": name,
         "features": features,
@@ -1041,7 +1072,7 @@ def _source_sql(db_engine: MultiDBEngine, request_text: str, source_table: str |
     if use_staged_src:
         cols_info = db_engine.staging_tables[source_table]["columns"]
         dt_col = _pick_col(cols_info, _DATE_PREFERENCE)
-        num_col = _pick_col(cols_info, _METRIC_PREFERENCE, numeric=True)
+        num_col = _pick_col(cols_info, _METRIC_PREFERENCE + ("budget", "profit", "margin", "cost", "spend"), numeric=True)
         if not dt_col or not num_col:
             return None, metric, (
                 f"Staged table staging.{source_table} needs a date column and a numeric measure column "
@@ -1049,18 +1080,20 @@ def _source_sql(db_engine: MultiDBEngine, request_text: str, source_table: str |
             )
         metric = num_col
         grp_expr = "'ALL'"
-        for cand in ("branch_code", "branch_name", "branch_id", "region", "category", "store_tier"):
+        for cand in ("branch_code", "branch_name", "branch_id", "region", "category", "store_tier", "dept", "department"):
             if any(str(c.get("name", "")).lower() == cand for c in cols_info):
-                grp_expr = f'CAST("{_pick_col(cols_info, (cand,))}" AS VARCHAR)'
+                picked_grp = _pick_col(cols_info, (cand,))
+                if picked_grp:
+                    grp_expr = f"CAST({quote_ident(picked_grp)} AS VARCHAR)"
                 if by_branch:
                     break
         if not by_branch:
             grp_expr = "'ALL'"
         sql = (
-            f'SELECT TRY_CAST("{dt_col}" AS DATE) AS dt, {grp_expr} AS grp, '
-            f'ROUND(SUM(COALESCE(TRY_CAST("{num_col}" AS DOUBLE), 0.0)), 2) AS val '
-            f'FROM staging."{source_table}" WHERE TRY_CAST("{dt_col}" AS DATE) IS NOT NULL '
-            f'GROUP BY 1, 2 ORDER BY 1, 2'
+            f"SELECT TRY_CAST({quote_ident(dt_col)} AS DATE) AS dt, {grp_expr} AS grp, "
+            f"ROUND(SUM(COALESCE(TRY_CAST({quote_ident(num_col)} AS DOUBLE), 0.0)), 2) AS val "
+            f"FROM staging.{quote_ident(source_table)} WHERE TRY_CAST({quote_ident(dt_col)} AS DATE) IS NOT NULL "
+            f"GROUP BY 1, 2 ORDER BY 1, 2"
         )
         return sql, metric, None
 
@@ -1068,19 +1101,58 @@ def _source_sql(db_engine: MultiDBEngine, request_text: str, source_table: str |
         if by_branch:
             sql = (
                 f"SELECT CAST(k.sale_date AS DATE) AS dt, b.branch_code AS grp, "
-                f"ROUND(SUM(COALESCE(k.{metric}, 0.0)), 2) AS val "
+                f"ROUND(SUM(COALESCE(k.{quote_ident(metric)}, 0.0)), 2) AS val "
                 f"FROM agg_daily_branch_kpi k JOIN dim_branch b ON b.branch_id = k.branch_id "
                 f"GROUP BY 1, 2 ORDER BY 2, 1"
             )
         else:
             sql = (
                 f"SELECT CAST(sale_date AS DATE) AS dt, 'ALL' AS grp, "
-                f"ROUND(SUM(COALESCE({metric}, 0.0)), 2) AS val "
+                f"ROUND(SUM(COALESCE({quote_ident(metric)}, 0.0)), 2) AS val "
                 f"FROM agg_daily_branch_kpi GROUP BY 1 ORDER BY 1"
             )
         return sql, metric, None
 
-    return None, metric, "No time-series source table (agg_daily_branch_kpi or a staged report) is available."
+    # Generic domain-agnostic discovery across attached non-staging DB tables
+    q_low = request_text.lower()
+    ext_prefs = _METRIC_PREFERENCE + ("budget", "profit", "margin", "cost", "spend", "balance", "price")
+    candidates: list[tuple[int, str, str, str]] = []
+    for tbl, info in db_engine.schema.items():
+        if tbl.startswith("staging."):
+            continue
+        tcols = info.get("columns") or []
+        dt_col = _pick_col(tcols, _DATE_PREFERENCE)
+        if not dt_col:
+            continue
+        # Prefer column explicitly requested in prompt
+        req_num = next(
+            (c["name"] for c in tcols if c["name"].lower() in q_low and not _ID_COL_RE.search(c["name"])),
+            None,
+        )
+        num_col = req_num or _pick_col(tcols, ext_prefs, numeric=True)
+        if not num_col:
+            continue
+        score = 0
+        if tbl.lower() in q_low:
+            score += 50
+        if req_num:
+            score += 40
+        if any(k in tbl.lower() for k in ("agg", "daily", "kpi", "fact", "sales", "budget", "revenue", "ledger")):
+            score += 10
+        candidates.append((score, tbl, dt_col, num_col))
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, best_tbl, dt_col, num_col = candidates[0]
+        sql = (
+            f"SELECT TRY_CAST({quote_ident(dt_col)} AS DATE) AS dt, 'ALL' AS grp, "
+            f"ROUND(SUM(COALESCE(TRY_CAST({quote_ident(num_col)} AS DOUBLE), 0.0)), 2) AS val "
+            f"FROM {quote_ident(best_tbl)} WHERE TRY_CAST({quote_ident(dt_col)} AS DATE) IS NOT NULL "
+            f"GROUP BY 1 ORDER BY 1"
+        )
+        return sql, num_col, None
+
+    return None, metric, "No time-series source table with a date and numeric column is available."
 
 
 # ---------------------------------------------------------------------------
@@ -1296,15 +1368,15 @@ def run_ds_pipeline(
         # A raw LIMIT 1000 slice used to show only the first few dates and no forecast
         # rows at all. Full per-series detail stays in staging.<table> for inspection.
         view_sql = (
-            f'SELECT CAST(forecast_date AS DATE) AS forecast_date, \'ALL\' AS series_group, '
+            f"SELECT CAST(forecast_date AS DATE) AS forecast_date, 'ALL' AS series_group, "
             f"ROUND(SUM(actual_value), 2) AS actual_value, ROUND(SUM(predicted_value), 2) AS predicted_value, "
             f"ROUND(SUM(lower_ci), 2) AS lower_ci, ROUND(SUM(upper_ci), 2) AS upper_ci, "
             f"BOOL_OR(is_forecast) AS is_forecast, ANY_VALUE(model_name) AS model_name "
-            f'FROM staging."{pred_table}" {where}GROUP BY 1 ORDER BY 1 LIMIT 1000'
+            f"FROM staging.{quote_ident(pred_table)} {where}GROUP BY 1 ORDER BY 1 LIMIT 1000"
         )
     else:
         view_sql = (
-            f'SELECT * FROM staging."{pred_table}" {where}ORDER BY forecast_date, series_group LIMIT 1000'
+            f"SELECT * FROM staging.{quote_ident(pred_table)} {where}ORDER BY forecast_date, series_group LIMIT 1000"
         )
     _, safe_sql, view_cols, view_rows, _ = db_engine.guardrail_and_execute(view_sql)
     view_forecast_rows = sum(1 for r in view_rows if len(r) > 6 and r[6]) if view_rows else 0
@@ -1362,7 +1434,7 @@ def answer_trend_question(db_engine: MultiDBEngine, pred_table: str = "sales_for
         f"ROUND(AVG(COALESCE(actual_value, predicted_value)), 2) AS avg_daily_sales, "
         f"COUNT(*) FILTER (WHERE actual_value IS NOT NULL) AS actual_days, "
         f"COUNT(*) FILTER (WHERE is_forecast) AS forecast_days "
-        f'FROM staging."{pred_table}" '
+        f"FROM staging.{quote_ident(pred_table)} "
         f"GROUP BY 1 ORDER BY 1 LIMIT 24"
     )
     ok, safe_sql, cols, rows, _err = db_engine.guardrail_and_execute(sql)

@@ -1,7 +1,12 @@
-fastapi>=0.136.0
-uvicorn>=0.34.0
-duckdb>=1.3.0
-sqlglot>=25.21.0
-httpx>=0.28.1
-python-multipart>=0.0.20
-python-dotenv>=1.0.0
+# Human-friendly ranges for local development.
+# Reproducible, hash-pinned build for the container: requirements.lock
+# Regenerate the lock with: uv pip compile requirements.in -o requirements.lock --python-version 3.12 --generate-hashes
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+duckdb>=1.1,<3.0
+sqlglot>=25.21,<32.0
+httpx>=0.27,<1.0
+python-multipart>=0.0.9,<1.0
+python-dotenv>=1.0,<2.0
+openpyxl>=3.1,<4.0
+PyJWT[crypto]>=2.8,<3.0

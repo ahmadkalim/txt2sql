@@ -1,5 +1,5 @@
 """Data-vs.-instruction splitter, local staging ingestion (Excel/CSV/TSV/Markdown/text),
-schema-only metadata privacy, and deterministic DuckDB reconciliation.
+schema-only metadata privacy, and deterministic DuckDB reconciliation (retail + domain-agnostic).
 Raw data rows are NEVER sent to any LLM.
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from db_engine import MultiDBEngine
+from db_engine import MultiDBEngine, quote_ident
 
 try:
     import openpyxl
@@ -72,7 +72,11 @@ def _parse_number(val: Any) -> tuple[bool, int | float | None]:
     return False, None
 
 
-SUMMARY_ROW_RE = re.compile(r"^(total(\s+.*)?|grand\s+total(\s+.*)?|subtotal(\s+.*)?|summary|\d+\s+rows?)$", re.I)
+# Exact summary labels only (avoid falsely dropping legitimate names like "Total Fitness Branch")
+SUMMARY_ROW_RE = re.compile(
+    r"^(?:grand\s+totals?|sub[-\s]?totals?|totals?:?|summary|overall\s+total|all\s+total|\d+\s+rows?)$",
+    re.I,
+)
 SERIAL_COL_RE = re.compile(r"^(s_?no|serial(_?no)?|row_?num(ber)?|idx|index|no|sl_?no)$", re.I)
 
 
@@ -80,7 +84,7 @@ def _is_summary_row(row: list[Any]) -> bool:
     cells = [str(c or "").strip() for c in row if str(c or "").strip() != ""]
     if not cells:
         return True
-    return any(SUMMARY_ROW_RE.match(c) for c in cells[:2]) or (len(cells) == 1 and bool(re.match(r"^\d+\s+rows?$", cells[0], re.I)))
+    return any(SUMMARY_ROW_RE.match(c) for c in cells[:2])
 
 
 def _normalize_table(raw_headers: list[Any], raw_rows: list[list[Any]]) -> tuple[list[tuple[str, str]], list[list[Any]]]:
@@ -125,8 +129,7 @@ def _normalize_table(raw_headers: list[Any], raw_rows: list[list[Any]]) -> tuple
 
 def _split_delimited_line(line: str, delim: str) -> list[str]:
     if delim == "|":
-        parts = [p.strip() for p in line.strip().strip("|").split("|")]
-        return parts
+        return [p.strip() for p in line.strip().strip("|").split("|")]
     if delim == "ws":
         return [p.strip() for p in re.split(r"\s{2,}", line.strip())]
     return next(csv.reader([line], delimiter=delim))
@@ -138,7 +141,6 @@ def split_instructions_and_data(raw_text: str) -> tuple[str, list[str], list[lis
     if len(lines) < 3:
         return raw_text.strip(), [], []
 
-    # Detect contiguous block of >=3 lines sharing a consistent delimiter (tab, pipe, comma, or 2+ spaces)
     best_start, best_end, best_delim = -1, -1, ""
     for delim in ("\t", "|", ",", "ws"):
         run_start = -1
@@ -151,7 +153,6 @@ def split_instructions_and_data(raw_text: str) -> tuple[str, list[str], list[lis
                 run_start = -1
                 continue
             if delim == "|" and "|" in s and re.fullmatch(r"[\s|:\-]+", s):
-                # Markdown separator row
                 if run_start != -1:
                     continue
             cols = _split_delimited_line(s, delim)
@@ -171,17 +172,16 @@ def split_instructions_and_data(raw_text: str) -> tuple[str, list[str], list[lis
     if best_start == -1:
         return raw_text.strip(), [], []
 
-    data_lines = [l for l in lines[best_start:best_end] if l.strip()]
-    # Filter markdown separator lines like |---|---|
+    data_lines = [line for line in lines[best_start:best_end] if line.strip()]
     if best_delim == "|":
-        data_lines = [l for l in data_lines if not re.fullmatch(r"[\s|:\-]+", l.strip())]
+        data_lines = [line for line in data_lines if not re.fullmatch(r"[\s|:\-]+", line.strip())]
     if len(data_lines) < 2:
         return raw_text.strip(), [], []
 
-    parsed = [_split_delimited_line(l, best_delim) for l in data_lines]
+    parsed = [_split_delimited_line(line, best_delim) for line in data_lines]
     headers = parsed[0]
     rows = parsed[1:]
-    instr_lines = [l for l in (lines[:best_start] + lines[best_end:]) if l.strip()]
+    instr_lines = [line for line in (lines[:best_start] + lines[best_end:]) if line.strip()]
     instruction = "\n".join(instr_lines).strip() or "Compare the uploaded report against the database and list discrepancies."
     return instruction, headers, rows
 
@@ -206,13 +206,18 @@ def ingest_file_to_staging(
     *,
     table_name: str | None = None,
 ) -> dict[str, Any]:
+    if not file_bytes or not file_bytes.strip():
+        raise ValueError(f"File '{filename}' is empty.")
     ext = Path(filename).suffix.lower()
     if not table_name:
         table_name = re.sub(r"[^a-zA-Z0-9_]+", "_", Path(filename).stem.lower()).strip("_") or "uploaded_report"
     if ext in (".xlsx", ".xls"):
         if openpyxl is None:
             raise RuntimeError("openpyxl is required to read Excel files.")
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True, read_only=True)
+        except Exception as exc:
+            raise ValueError(f"Invalid or corrupted Excel file '{filename}': {exc}") from exc
         ws = wb.active
         all_rows = [list(r) for r in ws.iter_rows(values_only=True)]
         wb.close()
@@ -243,21 +248,94 @@ def resolve_staged_table_name(db_engine: MultiDBEngine, text: str) -> str | None
     return list(db_engine.staging_tables.keys())[-1]
 
 
+def _resolve_generic_prod_target(
+    db_engine: MultiDBEngine,
+    instruction_text: str,
+    metric_col: str,
+    rpt_cols: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Dynamically find the best non-staging DB table for deterministic reconciliation on non-retail DBs."""
+    rpt_names = {c["name"].lower() for c in rpt_cols}
+    candidates: list[tuple[int, dict[str, Any]]] = []
+    q_low = instruction_text.lower()
+
+    for tbl, info in db_engine.schema.items():
+        if tbl.startswith("staging."):
+            continue
+        t_cols = info.get("columns") or []
+        dt_col = next(
+            (c["name"] for c in t_cols if any(k in c["type"].upper() for k in ("DATE", "TIME")) or "date" in c["name"].lower()),
+            None,
+        )
+        if not dt_col:
+            continue
+        num_cols = [
+            c["name"] for c in t_cols
+            if any(k in c["type"].upper() for k in ("DOUBLE", "FLOAT", "REAL", "DECIMAL", "BIGINT", "INTEGER", "NUMERIC"))
+            and not SERIAL_COL_RE.match(c["name"])
+            and not c["name"].lower().endswith("_id")
+        ]
+        if not num_cols:
+            continue
+
+        # Pick best matching numeric metric column
+        prod_metric = next((c for c in num_cols if c.lower() == metric_col.lower()), None)
+        if not prod_metric:
+            prod_metric = next((c for c in num_cols if metric_col.lower() in c.lower() or c.lower() in metric_col.lower()), None)
+        if not prod_metric:
+            prod_metric = num_cols[0]
+
+        # Optional group/entity key column shared with report
+        key_col = None
+        rpt_key_col = None
+        for rc in rpt_cols:
+            rc_low = rc["name"].lower()
+            if rc_low in ("date", "sale_date", "dt") or rc_low == metric_col.lower() or SERIAL_COL_RE.match(rc_low):
+                continue
+            for tc in t_cols:
+                if tc["name"].lower() == rc_low:
+                    key_col = tc["name"]
+                    rpt_key_col = rc["name"]
+                    break
+            if key_col:
+                break
+
+        score = 0
+        if tbl.lower() in q_low:
+            score += 50
+        if prod_metric.lower() == metric_col.lower():
+            score += 30
+        if key_col:
+            score += 20
+        score += len(rpt_names & {c["name"].lower() for c in t_cols}) * 5
+        candidates.append((score, {
+            "table": tbl,
+            "date_col": dt_col,
+            "metric_col": prod_metric,
+            "key_col": key_col,
+            "rpt_key_col": rpt_key_col,
+        }))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
+
+
 def run_deterministic_reconciliation(
     db_engine: MultiDBEngine,
     instruction_text: str,
     table_name: str = "uploaded_report",
 ) -> dict[str, Any] | None:
-    """Deterministically compare staging.<table_name> against prod ONLY on explicit full report-vs-DB reconciliation asks."""
+    """Deterministically compare staging.<table_name> against prod on explicit report-vs-DB reconciliation asks."""
     if table_name not in db_engine.staging_tables:
         return None
 
     q = instruction_text.strip()
-    # Never hijack short follow-ups, table inspections, or filtered/subset/top-N asks
     if len(q) < 12 or re.search(
         r"\b(only\s+(the\s+)?(missing|duplicate)|top\s+\d+|largest|smallest|exceed|greater\s+than|less\s+than|"
         r"whole\s+table|full\s+(table|report)|inspect\s+|select\s+\*|all\s+rows|\d+\s+(missing|duplicate|mismatch)|"
-        r"are\s+you\s+sure|sure\?\?|wdym|whaaat|what\s+the)\b",
+        r"are\s+you\s+sure|sure\?\?|wdym|whaaat|what\s+the)\b|[<>]=?\s*\d+",
         q,
         re.I,
     ):
@@ -269,9 +347,6 @@ def run_deterministic_reconciliation(
 
     info = db_engine.staging_tables[table_name]
     cols = info["columns"]
-    col_names = [c["name"] for c in cols]
-
-    # 2. Identify date/key, serial metadata, & metric columns (NEVER pick s_no as metric!)
     date_col = next((c["name"] for c in cols if c["type"] == "DATE" or "date" in c["name"].lower()), None)
     s_no_col = next((c["name"] for c in cols if SERIAL_COL_RE.match(c["name"])), None)
     branch_col = next((c["name"] for c in cols if c["name"].lower() in ("branch_id", "branch_code", "branch_name", "branch")), None)
@@ -281,45 +356,70 @@ def run_deterministic_reconciliation(
         and not SERIAL_COL_RE.match(c["name"])
         and c["name"].lower() not in ("branch_id", "product_id", "receipt_id")
     ]
-
-    if not date_col or not num_cols or "agg_daily_branch_kpi" not in db_engine.schema:
+    if not date_col or not num_cols:
         return None
 
-    # Prefer net_sales / total_net_sales / sales / amount over generic numeric columns
     metric_col = next(
         (c for c in num_cols if any(k in c for k in ("net_sales", "net_amt", "gross_sales", "sales", "amount", "revenue"))),
         num_cols[0],
     )
-    prod_metric = "net_sales"
-    if any(k in metric_col for k in ("gross_sales", "gross_amt")):
-        prod_metric = "gross_sales"
-    elif "return" in metric_col:
-        prod_metric = "return_amt"
-    elif "cogs" in metric_col:
-        prod_metric = "cogs"
-    elif "receipt" in metric_col:
-        prod_metric = "receipt_count"
-    elif "unit" in metric_col or "qty" in metric_col or "quantity" in metric_col:
-        prod_metric = "gross_units"
 
-    s_no_expr = f'CAST("{s_no_col}" AS VARCHAR)' if s_no_col else "'N/A'"
-    br_select_rpt = f', CAST("{branch_col}" AS VARCHAR) AS br_key' if branch_col else ""
-    br_select_db = f', {"CAST(k.branch_id AS VARCHAR)" if (branch_col and branch_col.lower() == "branch_id") else "b.branch_code"} AS br_key' if branch_col else ""
-    br_join_db = "JOIN dim_branch b ON b.branch_id = k.branch_id" if branch_col else ""
-    br_group = ", 2" if branch_col else ""
-    br_on = "AND LOWER(db.br_key) = LOWER(rpt.br_key)" if branch_col else ""
-    br_out = "COALESCE(db.br_key, rpt.br_key) AS branch," if branch_col else ""
-    key_partition = "rpt.dt, rpt.br_key" if branch_col else "rpt.dt"
+    qt_rpt = quote_ident(table_name)
+    qc_dt = quote_ident(date_col)
+    qc_met = quote_ident(metric_col)
+    s_no_expr = f"CAST({quote_ident(s_no_col)} AS VARCHAR)" if s_no_col else "'N/A'"
+
+    if "agg_daily_branch_kpi" in db_engine.schema:
+        prod_metric = "net_sales"
+        if any(k in metric_col for k in ("gross_sales", "gross_amt")):
+            prod_metric = "gross_sales"
+        elif "return" in metric_col:
+            prod_metric = "return_amt"
+        elif "cogs" in metric_col:
+            prod_metric = "cogs"
+        elif "receipt" in metric_col:
+            prod_metric = "receipt_count"
+        elif "unit" in metric_col or "qty" in metric_col or "quantity" in metric_col:
+            prod_metric = "gross_units"
+
+        br_select_rpt = f", CAST({quote_ident(branch_col)} AS VARCHAR) AS br_key" if branch_col else ""
+        br_select_db = (
+            f", {'CAST(k.branch_id AS VARCHAR)' if (branch_col and branch_col.lower() == 'branch_id') else 'b.branch_code'} AS br_key"
+            if branch_col else ""
+        )
+        br_join_db = "JOIN dim_branch b ON b.branch_id = k.branch_id" if branch_col else ""
+        br_group = ", 2" if branch_col else ""
+        br_on = "AND LOWER(db.br_key) = LOWER(rpt.br_key)" if branch_col else ""
+        br_out = "COALESCE(db.br_key, rpt.br_key) AS branch," if branch_col else ""
+        prod_from = f"agg_daily_branch_kpi k {br_join_db}"
+        prod_dt_expr = "CAST(k.sale_date AS DATE)"
+        prod_val_expr = f"ROUND(SUM(k.{quote_ident(prod_metric)}), 2)"
+    else:
+        target = _resolve_generic_prod_target(db_engine, instruction_text, metric_col, cols)
+        if not target:
+            return None
+        prod_metric = target["metric_col"]
+        key_col = target.get("key_col")
+        rpt_key_col = target.get("rpt_key_col")
+        br_select_rpt = f", CAST({quote_ident(rpt_key_col)} AS VARCHAR) AS br_key" if rpt_key_col else ""
+        br_select_db = f", CAST(k.{quote_ident(key_col)} AS VARCHAR) AS br_key" if key_col else ""
+        br_group = ", 2" if key_col else ""
+        br_on = "AND LOWER(db.br_key) = LOWER(rpt.br_key)" if key_col else ""
+        br_out = f"COALESCE(db.br_key, rpt.br_key) AS {quote_ident(key_col)}," if key_col else ""
+        prod_from = f"{quote_ident(target['table'])} k"
+        prod_dt_expr = f"CAST(k.{quote_ident(target['date_col'])} AS DATE)"
+        prod_val_expr = f"ROUND(SUM(k.{quote_ident(prod_metric)}), 2)"
+        branch_col = rpt_key_col
 
     sql = f"""
 WITH rpt_raw AS (
     SELECT
-        TRY_CAST("{date_col}" AS DATE) AS dt,
+        TRY_CAST({qc_dt} AS DATE) AS dt,
         {s_no_expr} AS s_no,
-        ROUND(TRY_CAST("{metric_col}" AS DOUBLE), 2) AS report_value
+        ROUND(TRY_CAST({qc_met} AS DOUBLE), 2) AS report_value
         {br_select_rpt}
-    FROM staging."{table_name}"
-    WHERE TRY_CAST("{date_col}" AS DATE) IS NOT NULL
+    FROM staging.{qt_rpt}
+    WHERE TRY_CAST({qc_dt} AS DATE) IS NOT NULL
 ),
 rpt AS (
     SELECT
@@ -331,18 +431,24 @@ rpt AS (
     FROM rpt_raw
 ),
 bounds AS (
-    SELECT CAST(MIN(dt) AS DATE) AS min_dt, CAST(MAX(dt) AS DATE) AS max_dt FROM rpt
+    SELECT
+        CAST(MIN(dt) AS DATE) AS min_dt,
+        CAST(MAX(dt) AS DATE) AS max_dt,
+        COUNT(DISTINCT dt) AS n_dt,
+        DATEDIFF('day', CAST(MIN(dt) AS DATE), CAST(MAX(dt) AS DATE)) + 1 AS span_days
+    FROM rpt
 ),
 db AS (
     SELECT
-        CAST(k.sale_date AS DATE) AS dt
+        {prod_dt_expr} AS dt
         {br_select_db},
-        ROUND(SUM(k.{prod_metric}), 2) AS database_value
-    FROM agg_daily_branch_kpi k
-    {br_join_db}
+        {prod_val_expr} AS database_value
+    FROM {prod_from}
     CROSS JOIN bounds
-    WHERE CAST(k.sale_date AS DATE) BETWEEN bounds.min_dt AND bounds.max_dt
-       OR CAST(k.sale_date AS DATE) IN (SELECT DISTINCT dt FROM rpt)
+    WHERE (
+        (bounds.span_days <= 45 OR bounds.n_dt >= bounds.span_days * 0.5)
+        AND {prod_dt_expr} BETWEEN bounds.min_dt AND bounds.max_dt
+    ) OR {prod_dt_expr} IN (SELECT DISTINCT dt FROM rpt)
     GROUP BY 1{br_group}
 )
 SELECT
