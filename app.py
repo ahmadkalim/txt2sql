@@ -368,9 +368,10 @@ def _parse_json_response(raw: str) -> dict[str, Any]:
 SCHEMA_ONLY_BLINDFOLD = (
     "=== MANDATORY ZERO-DATA PRIVACY FIREWALL — SCHEMA-ONLY SQL GENERATOR ===\n"
     "1. You are a SCHEMA-ONLY SQL GENERATOR. You have ZERO access to database rows, cell values,\n"
-    "   row counts, min/max dates, date bounds, distinct values, or query results.\n"
-    "2. The ONLY information you ever receive is table names, column names, data types, and static\n"
-    "   schema/enum rules. Nothing else about the data exists for you.\n"
+    "   row counts, distinct values, or query results.\n"
+    "2. The ONLY information you ever receive is table names, column names, data types, static\n"
+    "   schema/enum rules, and at most ONE date range (the earliest and latest date of the main\n"
+    "   fact table, given only so date filters are valid). Nothing else about the data exists for you.\n"
     "3. Every SQL statement you write executes locally in DuckDB on the user's machine. Query results go\n"
     "   directly to the UI results table/graph and are NEVER returned to you.\n"
     "4. If the user asks whether you can see their raw data, what a query returned, or how many rows exist,\n"
@@ -407,6 +408,14 @@ def _build_system_prompt(
     tables_meta = eng.live_data_range()
     staging_meta = eng.staging_schema_metadata()
     ownership = eng.describe_schema_context()
+    coverage = _data_coverage(eng)
+    coverage_rule = (
+        f"DATA COVERAGE: the main fact table holds dates from {coverage}. Use this only to pick a valid "
+        "date filter (for example 'last week', 'this quarter', 'in October'). Never quote it as a metric "
+        "and never assume data outside it.\n"
+        if coverage
+        else ""
+    )
     mode_rule = {
         "hybrid": "Execution Mode is **HYBRID**: You MUST return mode='HYBRID' with a valid DuckDB SELECT query in 'sql' and a concise plain-English explanation in 'chat_response'.",
         "sql_only": "Execution Mode is **SQL_ONLY**: Return mode='SQL_ONLY', chat_response='', and a valid DuckDB SELECT query in 'sql' (minimal tokens, no prose).",
@@ -422,7 +431,7 @@ def _build_system_prompt(
 
     domain_rules = (
         "7. Never confuse dim_branch.store_tier ('Flagship','Standard','Express') with dim_branch.region ('North','South','East','West','Central').\n"
-        "8. DATE FILTERING: You do NOT receive live date bounds, min/max dates, or available fiscal quarters. Only add date/fiscal-quarter filters when the user explicitly requests them, or when they are relative to Live Temporal Ground Truth (e.g. 'yesterday', 'last Monday').\n"
+        "8. DATE FILTERING: the DATA COVERAGE line gives only the earliest and latest date of the main fact table. Use it to bound date filters that users ask for (e.g. 'last week', 'this quarter', 'in October') and never quote it as a metric. Only add date/fiscal-quarter filters when the user requests a period or it is relative to Live Temporal Ground Truth (e.g. 'yesterday', 'last Monday').\n"
         "9. `prod` and `main` are STRICTLY READ-ONLY (never INSERT/UPDATE/DELETE/DROP/ALTER/CREATE on `prod` or `main`). Full mutable TABLE DDL/DML (`CREATE TABLE staging.X AS SELECT ...`, `INSERT`, `UPDATE`, `DELETE`, `ALTER TABLE`, `DROP TABLE`) IS allowed ONLY inside `staging.<table_name>`.\n"
         "10. COUNT TRUTHFULNESS & LIMIT N: When the user asks for N items (e.g. '3 missing dates', 'top 3 mismatches'), use LIMIT N (and COUNT(*) OVER () AS total_matches when helpful), and NEVER claim N rows were found if fewer rows exist.\n"
         "11. MONTH/PERIOD COMPARISON & CHARTING: When comparing two months or periods (e.g. 'compare June and July', 'June vs July', 'plot separate lines for June and July with difference'), NEVER return 1 summary row by year and NEVER join on full sale_date. ALWAYS align on EXTRACT(DAY FROM sale_date) AS day_of_month (1..31) with separate columns per month + difference.\n"
@@ -432,7 +441,7 @@ def _build_system_prompt(
         "15. RETURNS & SIGNS: return lines are stored with `is_return = TRUE` and a NEGATIVE `quantity`/`net_amt`. For 'most/least returns' use `ABS(SUM(quantity))` or `COUNT(*)`; for net units, filter `is_return = FALSE`.\n\n"
         if eng.has_retail_schema()
         else
-        "7. DATE FILTERING: You do NOT receive live date bounds or min/max dates. Only add date filters when the user explicitly requests them or relative to Live Temporal Ground Truth.\n"
+        "7. DATE FILTERING: the DATA COVERAGE line gives only the earliest and latest date of the main fact table. Use it to bound date filters that users ask for, and never quote it as a metric. Only add date filters when the user requests a period or relative to Live Temporal Ground Truth.\n"
         "8. `prod` and `main` are STRICTLY READ-ONLY. Mutable TABLE DDL/DML (`CREATE TABLE staging.X AS SELECT ...`, `INSERT`, `UPDATE`, `DELETE`) IS allowed ONLY inside `staging.<table_name>`.\n"
         "9. COUNT TRUTHFULNESS & LIMIT N: Respect requested limits with LIMIT N and use NULLIF(denom, 0) for all ratios.\n"
         "10. RECALCULATION & ANTI-REPEAT: If the user asks a NEW question, write appropriate SQL for that new question. If the user asks the SAME data question again, ALWAYS output a valid SQL query so DuckDB recalculates live results freshly.\n"
@@ -455,6 +464,7 @@ def _build_system_prompt(
         "6. Never invent columns or tables: only use tables/columns listed in Available Tables / Staging Tables / Loaded Schema.\n"
         f"{domain_rules}"
         f"{cal}\n"
+        f"{coverage_rule}"
         f"{tables_meta}\n\n"
         f"{staging_meta}\n\n"
         f"{ownership}\n\n"
@@ -492,6 +502,50 @@ def _sql_tables(sql: str) -> list[str]:
 
 _SPAN_PREFERRED = ("sale_date", "snapshot_date", "transaction_date", "order_date", "event_date", "date_id")
 _SPAN_SKIP = ("open", "close", "start", "end", "birth", "signup", "due", "expir", "paid", "updated")
+
+_COVERAGE_CACHE: dict[tuple[int, str, int], tuple[float, str]] = {}
+_COVERAGE_TTL_SECONDS = 120.0
+
+
+def _data_coverage(engine: Any) -> str:
+    """Earliest and latest date in the main fact table, as one "a to b" string.
+
+    This is the only value-level fact that may enter a prompt: two dates, so that a
+    user-requested period ("last week", "this quarter") maps to real data. Rows, counts,
+    cell values and query results stay blocked by the zero-data firewall.
+    """
+    schema = getattr(engine, "schema", {}) or {}
+    key = (id(engine), "|".join(sorted(schema.keys())), len(schema))
+    now = time.monotonic()
+    cached = _COVERAGE_CACHE.get(key)
+    if cached and now - cached[0] < _COVERAGE_TTL_SECONDS:
+        return cached[1]
+    ranked: list[tuple[int, int, str, str]] = []
+    for tbl, meta in schema.items():
+        if not isinstance(meta, dict):
+            continue
+        rows = int(meta.get("row_count") or 0)
+        if rows <= 0:
+            continue
+        for col in meta.get("columns") or []:
+            name = str(col.get("name", ""))
+            low = name.lower()
+            if "date" not in low or any(bad in low for bad in _SPAN_SKIP):
+                continue
+            rank = _SPAN_PREFERRED.index(low) if low in _SPAN_PREFERRED else 99
+            ranked.append((rank, -rows, tbl, name))
+    span = ""
+    for _rank, _rows, tbl, name in sorted(ranked)[:2]:
+        q = f'SELECT MIN("{name}"), MAX("{name}") FROM "{tbl}"'
+        try:
+            ok, _safe, _cols, rows, _err = engine.guardrail_and_execute(q)
+        except Exception:
+            continue
+        if ok and rows and rows[0] and rows[0][0]:
+            span = f"{rows[0][0]} to {rows[0][1]}"
+            break
+    _COVERAGE_CACHE[key] = (now, span)
+    return span
 
 
 def _date_span(engine: Any, sql: str) -> str:

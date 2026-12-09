@@ -966,14 +966,19 @@ class ZeroDataPrivacyFirewallTests(unittest.TestCase):
                     "999999.99",
                     "888888.88",
                     "REPORT_SECRET_VALUE",
-                    "2021-03-04",
-                    "2021-03-05",
                     "2 rows",
                     "3 rows",
-                    "MIN(",
-                    "MAX(",
                 ):
                     self.assertNotIn(leaked, prompt, f"System prompt leaked live data: {leaked}")
+
+            # The one allowed data-level fact: a single date range, so user-requested
+            # periods ('last week', 'this quarter') map onto the loaded data.
+            for prompt in sql_prompts:
+                self.assertIn("DATA COVERAGE", prompt)
+                self.assertIn("2021-03-04 to 2021-03-05", prompt)
+                self.assertEqual(prompt.count("2021-03-"), 2, "only the date range may reach the prompt")
+            self.assertNotIn("2021-03-04", chat_prompt)
+            self.assertNotIn("DATA COVERAGE", chat_prompt)
             eng.con.close()
 
     # 2. Outbound firewall blocks tabular / result payloads ----------------------
@@ -1012,8 +1017,15 @@ class ZeroDataPrivacyFirewallTests(unittest.TestCase):
             "Schema: fact_sales_line(line_id INTEGER, sale_date DATE, net_amt DOUBLE)\n"
             "Question: total net sales by branch for last month, ordered by region"
         )
+        # A date range (one or two values) is allowed; a whole row or table is not.
+        with_coverage = (
+            "Schema: fact_sales_line(line_id INTEGER, sale_date DATE, net_amt DOUBLE)\n"
+            "DATA COVERAGE: the main fact table holds dates from 2021-03-04 to 2021-03-05.\n"
+            "Question: show net sales for last week"
+        )
         for prov in sorted(CLOUD_PROVIDERS):
             _assert_zero_data_egress(prov, "Reply with JSON.", schema_only)
+            _assert_zero_data_egress(prov, "Reply with JSON.", with_coverage)
         # The local model runs on the user's machine and is not a cloud provider
         _assert_zero_data_egress("ollama", "Reply with JSON.", tsv)
 
