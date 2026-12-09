@@ -1243,6 +1243,48 @@ async def chat(req: ChatRequest):
     )
 
 
+async def _collect_chat_result(
+    req: ChatRequest, user: dict[str, Any] | None, client_ip: str
+) -> dict[str, Any]:
+    """Consume the streaming chat pipeline and return its final 'result' event as JSON.
+
+    Used by the synchronous JSON API so non-browser clients (Power BI visuals, scripts,
+    other services) can get rows without parsing SSE. The pipeline itself is unchanged,
+    so the zero-data firewall and read-only guards still apply.
+    """
+    result_payload: dict[str, Any] | None = None
+    thinking_steps: list[str] = []
+    async for chunk in _run_chat_stream(req, user=user, client_ip=client_ip):
+        for block in str(chunk).split("\n\n"):
+            block = block.strip()
+            if not block:
+                continue
+            event = "message"
+            data_str = ""
+            for line in block.splitlines():
+                if line.startswith("event:"):
+                    event = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_str += line[5:].strip()
+            if not data_str:
+                continue
+            try:
+                data = json.loads(data_str)
+            except Exception:
+                continue
+            if event == "thinking" and isinstance(data, dict):
+                step = data.get("step")
+                if step:
+                    thinking_steps.append(str(step))
+            elif event == "result" and isinstance(data, dict):
+                result_payload = data
+    if result_payload is None:
+        raise HTTPException(status_code=500, detail="Chat pipeline produced no result.")
+    if not result_payload.get("thinking_steps"):
+        result_payload["thinking_steps"] = thinking_steps
+    return result_payload
+
+
 @app.post("/api/chat")
 async def api_chat(req: ChatRequest, request: Request, user: dict[str, Any] = Depends(get_current_user)):
     _enforce_rate_limit(f"chat:{user['id']}", limit=60, window_seconds=60)
@@ -1251,6 +1293,15 @@ async def api_chat(req: ChatRequest, request: Request, user: dict[str, Any] = De
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache"},
     )
+
+
+@app.post("/api/query")
+async def api_query(req: ChatRequest, request: Request, user: dict[str, Any] = Depends(get_current_user)):
+    """Synchronous JSON API: question in, SQL + rows out. Same pipeline, guards and
+    schema-only firewall as /api/chat; returns a single JSON object instead of SSE."""
+    _enforce_rate_limit(f"query:{user['id']}", limit=60, window_seconds=60)
+    payload = await _collect_chat_result(req, user=user, client_ip=_client_ip(request))
+    return JSONResponse(payload)
 
 
 # ---------------------------------------------------------------------------

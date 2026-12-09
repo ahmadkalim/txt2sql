@@ -150,6 +150,7 @@ sessions. Details and the upgrade path: [`docs/ADR-001-scaling-state.md`](docs/A
 | `GET` | `/api/auth/sso/login`, `/api/auth/sso/callback` | public (when configured) |
 | `POST` | `/api/auth/password`, `/api/auth/mfa/enroll` \| `activate` \| `disable` | any user |
 | `POST` | `/api/chat` | any user (60/min) |
+| `POST` | `/api/query` | any user (60/min) — synchronous JSON: question in, SQL + rows out |
 | `GET/POST` | `/api/catalog`, `/api/databases`, `/api/staging` | any user / analyst+ |
 | `POST` | `/api/staging/sql`, `/api/staging/upload`, `/api/ds/predict` | analyst, admin |
 | `GET/POST/PATCH` | `/api/users`, `/api/users/{id}` | admin |
