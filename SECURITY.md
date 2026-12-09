@@ -19,7 +19,10 @@ for confirmed high-severity issues.
    layers enforce this: prompt scrubbing (`memory_logger.scrub_prompt_data`), a shape-based
    pre-flight classifier (`leak_guard.classify_payload`), and a hard assertion before any HTTP
    client is constructed (`providers._assert_zero_data_egress`). Blocked attempts are logged with
-   masked samples only.
+   masked samples only. The system prompt is server-authored (instructions, DDL, scrubbed history,
+   reference SQL), so prose-shaped findings there are advisory; record-shaped findings still block
+   everywhere. A withheld cloud call retries on the on-device model, and a turn always ends in an
+   answer rather than a bare error.
 2. **Read-only production data.** Attached databases are opened `READ_ONLY`; user SQL is parsed with
    `sqlglot`, restricted to a single `SELECT`, denied external-file/system functions, and executed
    with `enable_external_access = false` and a query timeout.
@@ -35,6 +38,8 @@ for confirmed high-severity issues.
 
 ## Deployment hardening checklist
 
+- [ ] Set `AUTH_REQUIRED=1` before exposing the console. The shipped default (`0`) has no sign-in
+      screen and serves every request as the built-in local administrator — local use only.
 - [ ] Terminate TLS at a reverse proxy and set `ALLOWED_ORIGINS` to your exact origin.
 - [ ] Set `AUTH_SECRET` to 32+ random bytes; keep it in a secret manager, not in the repo.
 - [ ] Set `AUTH_ADMIN_PASSWORD` (or run bootstrap from loopback); **never** expose an

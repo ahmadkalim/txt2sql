@@ -9,12 +9,12 @@ built with FastAPI, DuckDB and SQLGlot — with enterprise identity, row-level s
 
 | Guarantee | How it is enforced |
 |---|---|
-| **No raw data reaches a cloud LLM** | Prompt scrubbing → shape-based pre-flight classifier (`leak_guard`) → hard assertion before the HTTP client is constructed (`providers._assert_zero_data_egress`). Blocked payloads are logged with masked samples. |
+| **No raw data reaches a cloud LLM** | Prompt scrubbing → shape-based pre-flight classifier (`leak_guard`) → hard assertion before the HTTP client is constructed (`providers._assert_zero_data_egress`). Blocked payloads are logged with masked samples. The server's own prompt text is scored advisory-only (it is authored here, never user rows), and a withheld cloud call retries automatically on the on-device model, so a turn is answered instead of ending in a bare error. |
 | **Production data is read-only** | Databases attached `READ_ONLY`; single-statement `SELECT` only; external-file/system functions denied; `enable_external_access = false`; per-query timeout and row cap. |
 | **Users cannot see each other's work** | Isolated in-memory DuckDB workspace + private `staging.*` schema per user; session history keyed by user. |
 | **Row-level security** | Per-user `scope` policies are injected into the SQL AST, so joins, CTEs and `UNION` branches are all filtered. Empty allow-list = no rows. |
 | **Every privileged action is auditable** | Login, MFA, user/role/scope changes, config changes, data access (tables + SQL hash + row count — never values), blocked leaks. |
-| **Identity is enterprise-grade** | OIDC SSO (Entra ID / Okta / Keycloak / Auth0) with PKCE + state + nonce, TOTP MFA, account lockout, token revocation on password change. |
+| **Identity is enterprise-grade** (opt-in: `AUTH_REQUIRED=1`) | OIDC SSO (Entra ID / Okta / Keycloak / Auth0) with PKCE + state + nonce, TOTP MFA, account lockout, token revocation on password change. |
 
 ---
 
@@ -22,15 +22,23 @@ built with FastAPI, DuckDB and SQLGlot — with enterprise identity, row-level s
 
 ```bash
 pip install -r requirements.txt
-# Recommended for any shared deployment:
-export AUTH_SECRET="$(python -c 'import secrets;print(secrets.token_hex(32))')"
-export AUTH_ADMIN_USER=admin AUTH_ADMIN_PASSWORD='a-strong-password'
 python -m uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-Without `AUTH_ADMIN_PASSWORD`, the first visit shows a one-time **Initialize Organization Admin**
-screen. Bootstrap is loopback-only unless `ALLOW_OPEN_BOOTSTRAP=1`, so an exposed instance can
-never be claimed by a stranger.
+**Sign-in is off by default for now.** The console opens straight into the workspace as the built-in
+`local-operator` administrator; no login screen is shown. Everything else (RBAC, row scopes, audit,
+API keys) still works, and the full identity stack is unchanged behind the switch:
+
+```bash
+# Turn sign-in back on (password + MFA + optional OIDC SSO):
+export AUTH_REQUIRED=1
+export AUTH_SECRET="$(python -c 'import secrets;print(secrets.token_hex(32))')"
+export AUTH_ADMIN_USER=admin AUTH_ADMIN_PASSWORD='a-strong-password'
+```
+
+With `AUTH_REQUIRED=1` and no `AUTH_ADMIN_PASSWORD`, the first visit shows a one-time
+**Initialize Organization Admin** screen. Bootstrap is loopback-only unless
+`ALLOW_OPEN_BOOTSTRAP=1`, so an exposed instance can never be claimed by a stranger.
 
 ### Docker
 
@@ -53,6 +61,7 @@ Mount `/app/state` so users, sessions and audit survive a restart.
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `AUTH_REQUIRED` | `0` | `1` requires sign-in to use the console; `0` runs as the built-in local administrator. |
 | `AUTH_SECRET` | random, persisted in state DB | HMAC key for session tokens. Set it explicitly in production. |
 | `AUTH_ADMIN_USER` / `AUTH_ADMIN_PASSWORD` | – / – | Non-interactive admin bootstrap. |
 | `ALLOW_OPEN_BOOTSTRAP` | `0` | Allow first-visit admin claim from a non-loopback address. Keep `0`. |

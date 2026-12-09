@@ -35,6 +35,8 @@ from ds_pipeline import (
     is_ds_followup_request,
     is_ds_prediction_request,
     is_growth_question,
+    is_stockout_risk_request,
+    run_deterministic_stockout_risk,
     run_ds_pipeline,
     wants_chart,
 )
@@ -79,6 +81,11 @@ _RESTRICTED_TABLES = {
 }
 _CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _CSRF_EXEMPT = {"/api/auth/login", "/api/auth/bootstrap", "/api/auth/sso/callback"}
+
+
+def auth_required() -> bool:
+    """Sign-in is off by default; set AUTH_REQUIRED=1 to enforce logins again."""
+    return os.environ.get("AUTH_REQUIRED", "0").strip().lower() in ("1", "true", "yes", "on")
 
 _ALLOWED_ORIGINS = [
     o.strip()
@@ -133,6 +140,12 @@ def _resolve_engine(user: dict[str, Any] | None = None) -> MultiDBEngine:
 async def lifespan(_: FastAPI):
     load_settings()
     auth.ensure_env_admin()
+    if not auth_required():
+        operator = auth.ensure_local_operator()
+        logger.warning(
+            "sign-in disabled; console runs as a local administrator",
+            extra={"event": "auth_disabled", "username": operator["username"]},
+        )
     purged = observability.purge_expired_logs()
     if purged:
         logger.info("purged expired log files", extra={"event": "log_retention", "rows": purged})
@@ -246,6 +259,9 @@ _PASSWORD_CHANGE_PATHS = {
 async def get_current_user(request: Request) -> dict[str, Any]:
     tok, api_key = _extract_auth_token(request)
     user = auth.verify_api_key(api_key) if api_key else (auth.verify_token(tok) if tok else None)
+    if not user and not auth_required():
+        # Sign-in screen removed for now: every request runs as the local operator.
+        user = auth.ensure_local_operator()
     if not user:
         raise HTTPException(status_code=401, detail="Authentication required.")
     if user.get("must_change_password") and request.url.path not in _PASSWORD_CHANGE_PATHS:
@@ -411,13 +427,18 @@ def _build_system_prompt(
         "10. COUNT TRUTHFULNESS & LIMIT N: When the user asks for N items (e.g. '3 missing dates', 'top 3 mismatches'), use LIMIT N (and COUNT(*) OVER () AS total_matches when helpful), and NEVER claim N rows were found if fewer rows exist.\n"
         "11. MONTH/PERIOD COMPARISON & CHARTING: When comparing two months or periods (e.g. 'compare June and July', 'June vs July', 'plot separate lines for June and July with difference'), NEVER return 1 summary row by year and NEVER join on full sale_date. ALWAYS align on EXTRACT(DAY FROM sale_date) AS day_of_month (1..31) with separate columns per month + difference.\n"
         "12. RECALCULATION & ANTI-REPEAT: If the user asks a NEW question, never reuse old SQL. If the user asks the SAME data question again, ALWAYS return a valid SQL query so DuckDB recalculates live results freshly (never return CHAT_ONLY saying you already answered).\n"
-        "13. STOCKOUT RISK & RECENT VELOCITY: For stockout risk / days-of-supply questions, ALWAYS filter `fact_inventory_daily` at the latest `snapshot_date` to `stock_on_hand > 0`, compute `avg_daily_sales` over the last 14 days anchored on the latest `sale_date` in `fact_sales_line`, compute `ROUND(stock_on_hand / NULLIF(avg_daily_sales, 0), 1) AS estimated_days_remaining`, and `ORDER BY estimated_days_remaining ASC` where `avg_daily_sales > 0`.\n\n"
+        "13. STOCKOUT RISK & RECENT VELOCITY: For stockout risk / days-of-supply questions, ALWAYS: (a) filter `fact_inventory_daily` at the latest `snapshot_date` to `stock_on_hand > 0`; (b) match inventory and sales at the EXACT SAME grain (if output is per branch+product, group sales by `(branch_id, product_id)` — NEVER divide single-branch stock by company-wide sales!); (c) compute `avg_daily_sales` as `SUM(CASE WHEN is_return = FALSE THEN quantity ELSE 0 END) / 14.0` over the last 14 days anchored on the latest `sale_date` (NEVER `AVG(quantity)` per row!); and (d) divide `stock_on_hand` by the UNROUNDED `total_qty / 14.0` before rounding `estimated_days_remaining` to 1 decimal place.\n"
+        "14. DATE COLUMNS: prefer the fact table's own date column (e.g. `sale_date`, `snapshot_date`) and a plain range filter. A date dimension may use a different key (`date_id`) or FISCAL periods (`fiscal_quarter`, `fiscal_year` can be offset from the calendar year), so never join a fact date to a dimension column whose name does not match, and never filter a calendar quarter through a fiscal column. For 'this quarter' or 'Q4 2026' compute CALENDAR dates in SQL (e.g. `sale_date >= DATE_TRUNC('QUARTER', CURRENT_DATE)` and `sale_date < DATE_TRUNC('QUARTER', CURRENT_DATE) + INTERVAL '3' MONTH`) and filter the fact table directly.\n"
+        "15. RETURNS & SIGNS: return lines are stored with `is_return = TRUE` and a NEGATIVE `quantity`/`net_amt`. For 'most/least returns' use `ABS(SUM(quantity))` or `COUNT(*)`; for net units, filter `is_return = FALSE`.\n\n"
         if eng.has_retail_schema()
         else
         "7. DATE FILTERING: You do NOT receive live date bounds or min/max dates. Only add date filters when the user explicitly requests them or relative to Live Temporal Ground Truth.\n"
         "8. `prod` and `main` are STRICTLY READ-ONLY. Mutable TABLE DDL/DML (`CREATE TABLE staging.X AS SELECT ...`, `INSERT`, `UPDATE`, `DELETE`) IS allowed ONLY inside `staging.<table_name>`.\n"
         "9. COUNT TRUTHFULNESS & LIMIT N: Respect requested limits with LIMIT N and use NULLIF(denom, 0) for all ratios.\n"
-        "10. RECALCULATION & ANTI-REPEAT: If the user asks a NEW question, write appropriate SQL for that new question. If the user asks the SAME data question again, ALWAYS output a valid SQL query so DuckDB recalculates live results freshly.\n\n"
+        "10. RECALCULATION & ANTI-REPEAT: If the user asks a NEW question, write appropriate SQL for that new question. If the user asks the SAME data question again, ALWAYS output a valid SQL query so DuckDB recalculates live results freshly.\n"
+        "11. SAME-GRAIN RATES & STOCKOUT RISK: For days-of-supply / stockout-risk / rate queries on ANY schema: (a) filter to positive stock (`> 0`); (b) aggregate stock and sales velocity at the EXACT SAME grouping keys (never divide single-location stock by all-location sales); (c) compute daily velocity as `SUM(qty) / N_days` anchored on the latest `sale_date` in the sales table (NEVER `AVG(qty)` per transaction row); and (d) divide by the unrounded velocity before rounding days remaining.\n"
+        "12. DATE COLUMNS: prefer the fact table's own date column and a plain range filter. A joined date dimension may use a different key or fiscal periods, so never join dates on mismatched column names.\n"
+        "13. RETURNS & SIGNS: return lines often carry a NEGATIVE quantity. For 'most/least returns' use `ABS(SUM(quantity))` or `COUNT(*)`; for net units, exclude return rows.\n\n"
     )
 
     return (
@@ -467,6 +488,34 @@ def _sql_tables(sql: str) -> list[str]:
         return sorted({str(t.name) for t in tree.find_all(exp.Table) if t.name})
     except Exception:
         return []
+
+
+_SPAN_PREFERRED = ("sale_date", "snapshot_date", "transaction_date", "order_date", "event_date", "date_id")
+_SPAN_SKIP = ("open", "close", "start", "end", "birth", "signup", "due", "expir", "paid", "updated")
+
+
+def _date_span(engine: Any, sql: str) -> str:
+    """Earliest..latest date in the tables a statement used, so an empty result can say why."""
+    schema = getattr(engine, "schema", {}) or {}
+    ranks: list[tuple[int, int, str, str]] = []
+    for tbl in _sql_tables(sql)[:6]:
+        meta = schema.get(tbl) or {}
+        for col in meta.get("columns") or []:
+            name = str(col.get("name", ""))
+            low = name.lower()
+            if "date" not in low or any(bad in low for bad in _SPAN_SKIP):
+                continue
+            rank = _SPAN_PREFERRED.index(low) if low in _SPAN_PREFERRED else 99
+            ranks.append((rank, -int(meta.get("row_count") or 0), tbl, name))
+    for _rank, _rows, tbl, name in sorted(ranks):
+        q = f'SELECT MIN("{name}"), MAX("{name}") FROM "{tbl}"'
+        try:
+            ok, _safe, _cols, rows, _err = engine.guardrail_and_execute(q)
+        except Exception:
+            continue
+        if ok and rows and rows[0] and rows[0][0]:
+            return f"{rows[0][0]} to {rows[0][1]}"
+    return ""
 
 
 async def _run_chat_stream(
@@ -599,6 +648,14 @@ async def _run_chat_stream(
     ):
         yield step("Running 6-step Data Science & ML pipeline in isolated `staging` schema…")
         ds_res = await asyncio.to_thread(run_ds_pipeline, eng, clean_question, source_table=target_staged)
+        if not ds_res.get("ok") and target_staged:
+            # A staged report without a usable date/measure column must not silently turn the
+            # forecast into a chat answer. Retry once against the live catalog instead.
+            yield step(
+                f"staging.{target_staged} cannot train a forecast ({ds_res.get('error')}) "
+                "— retrying against the live catalog…"
+            )
+            ds_res = await asyncio.to_thread(run_ds_pipeline, eng, clean_question, source_table=None)
         if ds_res.get("ok"):
             out_mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
             diag = ds_res.get("diagnostics") or {}
@@ -640,7 +697,87 @@ async def _run_chat_stream(
                 "fallback_reason": None, "thinking_steps": steps,
             })
             return
-        yield step(f"DS pipeline note: {ds_res.get('error')} — falling back to SQL LLM")
+        reason = str(ds_res.get("error") or "no usable time-series source")
+        unavailable_msg = (
+            "A forecast needs a dated history: one table with a date column and at least 3 dated "
+            "values of the measure you want to project. "
+            f"I could not build one from the current workspace ({reason}), and I will not invent a "
+            "number in place of a model. Load or stage such a table and ask again; the pipeline "
+            "then runs fully on this machine and no rows leave it."
+        )
+        yield step(f"Forecast unavailable: {reason}")
+        sessions.record_turn(
+            session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
+            assistant_answer=unavailable_msg, mode="CHAT_ONLY", executed_provider="duckdb",
+            executed_model="ds_pipeline_unavailable", error=reason, thinking_steps=steps, user_id=uid,
+        )
+        yield sse("result", {
+            "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": unavailable_msg,
+            "insights": [], "sql": "", "columns": [], "rows": [], "row_count": 0,
+            "exec_ms": 0.0, "chart": None,
+            "executed_provider": "duckdb", "executed_model": "ds_pipeline_unavailable",
+            "executed_spec": "duckdb:ds_pipeline_unavailable", "used_fallback": False,
+            "fallback_reason": reason, "thinking_steps": steps,
+        })
+        return
+
+    # Deterministic Stockout-Risk engine (guarantees same-grain math, SUM(qty)/14.0, unrounded division)
+    if is_stockout_risk_request(clean_question):
+        yield step("Running deterministic stockout-risk analysis (same-grain inventory vs 14d sales velocity)…")
+        sr_res = await asyncio.to_thread(run_deterministic_stockout_risk, eng, clean_question)
+        if sr_res.get("ok"):
+            out_mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
+            cols, rows = sr_res["columns"], sr_res["rows"]
+            fact = interpret_results(clean_question, cols, rows) if out_mode == "HYBRID" and rows else ""
+            notes = sr_res.get("notes") or []
+            summary_msg = (
+                "" if out_mode == "SQL_ONLY"
+                else f"Deterministic stockout risk ({sr_res['grain']}, {sr_res['window_days']}-day velocity, "
+                     f"lead time assumed {sr_res['lead_time_days']} day(s))."
+                     + (f"\n\nComputed locally: {fact}" if fact else "")
+                     + ("\n\nWhat this score can and cannot see:\n- " + "\n- ".join(notes) if notes else "")
+            )
+            yield step(f"Stockout risk query executed -> {len(rows)} row(s)")
+            sessions.record_turn(
+                session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
+                assistant_answer=summary_msg, mode=out_mode, executed_provider="duckdb",
+                executed_model="deterministic_stockout", sql=sr_res["sql"],
+                result_summary=f"{len(rows)} row(s) returned", thinking_steps=steps,
+                user_id=uid,
+            )
+            yield sse("result", {
+                "turn_index": turn_index, "mode": out_mode, "chat_response": summary_msg,
+                "sql": sr_res["sql"], "columns": cols, "rows": rows, "row_count": len(rows), "exec_ms": 5.0,
+                "executed_provider": "duckdb", "executed_model": "deterministic_stockout",
+                "executed_spec": "duckdb:deterministic_stockout", "used_fallback": False,
+                "fallback_reason": None, "thinking_steps": steps,
+            })
+            return
+
+        # The risk method is unavailable on this workspace. Say so, with the reason.
+        # Never fall through to the LLM: a guessed risk list is worse than no list.
+        sr_error = str(sr_res.get("error") or "the inventory and sales tables could not be read")
+        unavailable_msg = (
+            "I could not run the stock-risk method on this workspace: " + sr_error + " "
+            "It needs four tables: fact_inventory_daily (snapshot_date, branch_id, product_id, "
+            "stock_on_hand), fact_sales_line (sale_date, branch_id, product_id, quantity), "
+            "dim_branch and dim_product. I will not guess a risk list in place of the calculation."
+        )
+        yield step(f"Stockout risk unavailable: {sr_error}")
+        sessions.record_turn(
+            session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
+            assistant_answer=unavailable_msg, mode="CHAT_ONLY", executed_provider="duckdb",
+            executed_model="deterministic_stockout_unavailable", error=sr_error,
+            thinking_steps=steps, user_id=uid,
+        )
+        yield sse("result", {
+            "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": unavailable_msg,
+            "sql": sr_res.get("sql", ""), "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
+            "executed_provider": "duckdb", "executed_model": "deterministic_stockout_unavailable",
+            "executed_spec": "duckdb:deterministic_stockout_unavailable", "used_fallback": False,
+            "fallback_reason": sr_error, "thinking_steps": steps,
+        })
+        return
 
     # Growth question: recalculate forecast freshly if repeated so live DB updates are reflected
     if is_growth_question(clean_question):
@@ -754,10 +891,30 @@ async def _run_chat_stream(
 
     for attempt in range(1, max(1, req.max_retries) + 2):
         yield step(f"Calling {primary} (attempt {attempt})…")
+        res: dict[str, Any] | None = None
+        call_error = ""
         try:
             res = await generate_with_failover(primary, sys_prompt, user_msg, temperature=0.0, max_tokens=max_tokens, task_hint=task_hint)
             last_exec = res
+        except PermissionError as exc:
+            # The zero-data firewall withheld the payload, which is correct — but the turn must
+            # still produce an answer. The on-device model is exempt (no egress), so retry there
+            # instead of dead-ending the user with a raw error.
+            call_error = str(exc)
+            local_spec = f"ollama:{s.get('local_fallback_1', 'qwen2.5-coder:3b')}"
+            yield step("Zero-data firewall withheld the cloud payload (no raw rows left this machine). Retrying on-device…")
+            try:
+                res = await generate_with_failover(
+                    local_spec, sys_prompt, user_msg, temperature=0.0, max_tokens=max_tokens, task_hint=task_hint,
+                )
+                last_exec = res
+                yield step(f"On-device model {res['executed_spec']} answered instead")
+            except Exception as local_exc:
+                call_error = f"{call_error} | on-device retry failed: {local_exc}"
         except Exception as exc:
+            call_error = str(exc)
+
+        if res is None:
             if critic_fix_sql:
                 ok_cf, safe_cf, cols_cf, rows_cf, _ = await asyncio.to_thread(
                     eng.guardrail_and_execute, critic_fix_sql, allow_staging_ddl=allow_stg
@@ -766,14 +923,26 @@ async def _run_chat_stream(
                     sql, cols, rows, mode = safe_cf, cols_cf, rows_cf, "HYBRID"
                     chat_resp = "Executed the verified query from the critic check:"
                     break
-            err_msg = f"All providers failed: {exc}"
-            yield step(err_msg)
+            # Never end a turn with a bare error: say what happened and what is still available.
+            outage_msg = (
+                "I could not run that question on a model just now, and I will not guess a number "
+                f"instead. Detail: {strip_ansi(call_error)[:300]} "
+                "The schema panel and the last results stay valid; retry in a moment, or ask a "
+                "simpler variant of the question."
+            )
+            yield step(strip_ansi(call_error)[:300])
             sessions.record_turn(
                 session_id=req.session_id, turn_index=turn_index, user_prompt=clean_question,
-                assistant_answer=err_msg, mode="CHAT_ONLY", executed_provider="none",
-                executed_model="none", error=err_msg, thinking_steps=steps, user_id=uid,
+                assistant_answer=outage_msg, mode="CHAT_ONLY", executed_provider="fallback",
+                executed_model="provider_unavailable", error=call_error, thinking_steps=steps, user_id=uid,
             )
-            yield sse("error", {"message": err_msg, "turn_index": turn_index})
+            yield sse("result", {
+                "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": outage_msg,
+                "sql": "", "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
+                "executed_provider": "fallback", "executed_model": "provider_unavailable",
+                "executed_spec": "fallback:provider_unavailable", "used_fallback": True,
+                "fallback_reason": call_error, "blocked": True, "thinking_steps": steps,
+            })
             return
 
         if res["used_fallback"]:
@@ -810,6 +979,25 @@ async def _run_chat_stream(
                 yield step("Re-executing live SQL query against DuckDB to recalculate results…")
                 sql = prior_sql
                 mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
+
+        # Guard: never answer a read question with the previous turn's write refusal.
+        _WRITE_REQ = r"\b(drop\s+table|delete|truncate|insert\s+into|update\s+\w+\s+set|alter\s+table|wipe)\b"
+        repeated_refusal = (
+            not sql
+            and re.search(_WRITE_REQ, chat_resp or "", re.I)
+            and not re.search(_WRITE_REQ, clean_question or "", re.I)
+            and attempt <= req.max_retries
+        )
+        if repeated_refusal:
+            yield step("Discarded an answer about a different (write) request; re-asking the current question…")
+            user_msg = (
+                f"Question: {clean_question}\n"
+                "Your last answer described a DIFFERENT request about changing data. Answer ONLY the "
+                "question shown here. It is a read-only data question: return mode='HYBRID' with one "
+                "DuckDB SELECT query that answers it."
+            )
+            chat_resp = ""
+            continue
 
         if mode == "CHAT_ONLY" or not sql:
             mode = "CHAT_ONLY"
@@ -928,13 +1116,22 @@ async def _run_chat_stream(
 
     if mode == "HYBRID":
         if not rows:
+            span = await asyncio.to_thread(_date_span, eng, sql) if sql else ""
             empty_notice = (
-                "0 row(s) returned from DuckDB. The dates, categories, or IDs you filtered on "
-                "may fall outside the loaded data — check the exact column names in the Schema "
-                "panel, or widen the date range."
+                "0 row(s) returned from DuckDB — the query itself ran fine, so this window has no data. "
+                + (f"The loaded data covers {span}. " if span else "")
+                + "Ask for a period inside that range, or ask again without the date filter."
             )
             if not chat_resp or "0 row" not in chat_resp.lower():
                 chat_resp = empty_notice
+        elif len(rows) == 1 and all(v is None for v in rows[0]):
+            span = await asyncio.to_thread(_date_span, eng, sql) if sql else ""
+            chat_resp = (
+                "DuckDB returned one empty value (NULL), so that period has no matching records"
+                + (f"; the loaded data covers {span}" if span else "")
+                + "."
+            )
+            rows = []
         else:
             fact = await asyncio.to_thread(interpret_results, clean_question, cols, rows)
             if fact:
@@ -1083,10 +1280,14 @@ async def api_ready():
 async def api_auth_status(request: Request):
     tok, api_key = _extract_auth_token(request)
     user = auth.verify_api_key(api_key) if api_key else (auth.verify_token(tok) if tok else None)
+    required = auth_required()
+    if not user and not required:
+        user = auth.ensure_local_operator()
     return {
         "authenticated": bool(user),
-        "needs_setup": auth.user_count() == 0,
-        "sso_enabled": sso.OidcSettings.from_env().enabled,
+        "auth_required": required,
+        "needs_setup": required and auth.user_count() == 0,
+        "sso_enabled": required and sso.OidcSettings.from_env().enabled,
         "sso_label": os.environ.get("SSO_LABEL", "Single sign-on"),
         "user": user,
     }

@@ -606,13 +606,75 @@ class StagingPrivacyModesAndAutoTests(unittest.TestCase):
             self.assertEqual(r_hi["sql"], "")
 
             r_zero = self._collect_sse_result(
-                v2_app.chat(v2_app.ChatRequest(question="forecast 2099 sales", execution_mode="auto", session_id="test_truth"))
+                v2_app.chat(v2_app.ChatRequest(question="list sales for 2099", execution_mode="auto", session_id="test_truth"))
             )
             self.assertEqual(r_zero["row_count"], 0)
             self.assertIn("0 row(s) returned", r_zero["chat_response"])
             self.assertNotIn("strong growth", r_zero["chat_response"])
 
+            # A forecast that cannot be modelled is stated once, deterministically, instead of
+            # being handed to another model that answers with an invented trend.
+            r_fc = self._collect_sse_result(
+                v2_app.chat(v2_app.ChatRequest(question="forecast 2099 sales", execution_mode="auto", session_id="test_truth"))
+            )
+            self.assertEqual(r_fc["executed_model"], "ds_pipeline_unavailable")
+            self.assertEqual(r_fc["row_count"], 0)
+            self.assertNotIn("strong growth", r_fc["chat_response"])
+
         v2_app.sessions.clear("test_truth")
+
+    def test_provider_outage_returns_a_result_not_a_bare_error(self):
+        """A failed turn must still answer in words; the UI must never get a bare error event."""
+        from unittest.mock import patch
+        import app as v2_app
+
+        async def outage(*args, **kwargs):
+            raise RuntimeError("All providers in failover chain failed: simulated outage")
+
+        sid = "test_provider_outage"
+        v2_app.sessions.clear(sid)
+        with patch.object(v2_app, "generate_with_failover", side_effect=outage):
+            res = self._collect_sse_result(
+                v2_app.chat(v2_app.ChatRequest(
+                    question="top 5 products by net sales", execution_mode="auto", session_id=sid,
+                ))
+            )
+        self.assertEqual(res["executed_model"], "provider_unavailable")
+        self.assertEqual(res["mode"], "CHAT_ONLY")
+        self.assertIn("will not guess", res["chat_response"])
+        v2_app.sessions.clear(sid)
+
+    def test_withheld_cloud_payload_retries_on_device(self):
+        """The zero-data firewall withholds cloud egress; the turn continues on the local model."""
+        from unittest.mock import patch
+        import app as v2_app
+
+        seen: list[str] = []
+
+        async def firewall_then_local(spec, system, user, **kwargs):
+            seen.append(str(spec))
+            if str(spec).startswith(("gemini", "groq", "openrouter")):
+                raise PermissionError(
+                    "ZERO-DATA FIREWALL: Blocked outbound cloud call containing tabular data or query results."
+                )
+            return LiveDBAndCriticTests()._mock_res({
+                "mode": "HYBRID",
+                "chat_response": "Answer produced on-device.",
+                "sql": "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = 'main'",
+            })
+
+        sid = "test_firewall_local_retry"
+        v2_app.sessions.clear(sid)
+        with patch.object(v2_app, "generate_with_failover", side_effect=firewall_then_local):
+            res = self._collect_sse_result(
+                v2_app.chat(v2_app.ChatRequest(
+                    question="how many tables are loaded", execution_mode="auto", session_id=sid,
+                ))
+            )
+        self.assertTrue(any(s.startswith("ollama:") for s in seen), seen)
+        self.assertIn(res["mode"], ("HYBRID", "SQL_ONLY"))
+        self.assertEqual(res["executed_model"], "mock-model")
+        v2_app.sessions.clear(sid)
 
     def test_reconciliation_fingerprint_skips_repeat_unless_recheck(self):
         import duckdb
@@ -1324,6 +1386,26 @@ class ForecastInsightAndAuditTests(unittest.TestCase):
         self.assertTrue(is_growth_question("are the sales even growing or not?"))
         self.assertFalse(is_growth_question("which product is trending the most?"))
 
+    def test_forecast_with_explanation_is_still_a_forecast(self):
+        """Regression: "predict … and explain the trend" used to be demoted to chat.
+
+        The first run answered "time-series forecasting requires fitting regression…" while a
+        later repeat of the same question produced a forecast — a self-contradiction caused by
+        the word "explain" appearing in this gate.
+        """
+        from ds_pipeline import is_ds_prediction_request
+
+        self.assertTrue(
+            is_ds_prediction_request(
+                "Predict the next 30 days of net_sales with a 95% confidence band and explain what drives the trend"
+            )
+        )
+        self.assertTrue(is_ds_prediction_request("Forecast the coming 6 weeks of revenue for region North"))
+        self.assertTrue(is_ds_prediction_request("predict the sales for the next month"))
+        # Post-hoc analysis of an existing forecast stays out of the pipeline
+        self.assertFalse(is_ds_prediction_request("Why is the forecast so low? explain it"))
+        self.assertFalse(is_ds_prediction_request("query staging.sales_forecast and show all rows"))
+
     def test_single_pasted_row_is_blocked_for_cloud(self):
         from providers import CLOUD_PROVIDERS, _assert_zero_data_egress
 
@@ -1492,6 +1574,48 @@ class LeakGuardTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     _assert_zero_data_egress(prov, "Reply with JSON.", payload)
 
+    def test_own_system_prompt_never_trips_the_firewall(self):
+        """The app's own numbered instructions and sanitized history are not user data.
+
+        Regression: these two shapes blocked 22 of 45 real cloud calls, including 8 repeats
+        of one identical question, because prompt prose was scored like a result dump.
+        """
+        import leak_guard
+        from providers import CLOUD_PROVIDERS, _assert_zero_data_egress
+
+        system_prompt = (
+            "You are a **Power BI, DBMS, and SQL Analytics Assistant**.\n"
+            "2. GENERATE SQL FOR EVERY DATA QUESTION: For ANY question about table counts, "
+            "schemas, row counts, metrics, OR follow-up challenges ('are you sure?', "
+            "'check again', 'verify'), generate SQL that runs against live DuckDB. For table "
+            "count questions, use: `SELECT COUNT(*) AS table_count FROM information_schema.tables`.\n"
+            "3. Never write placeholder variables like `$X`; describe what the query computes.\n"
+            "Turn 2 Prior SQL (reference only, re-query DB for results): WITH june_sales AS "
+            "(SELECT EXTRACT(DAY FROM sale_date) AS day_of_month, SUM(net_sales) AS june_net_sales "
+            "FROM agg_daily_branch_kpi WHERE EXTRACT(MONTH FROM sale_date) = 6 GROUP BY 1)\n"
+            "Loaded Schema:\nCREATE TABLE agg_daily_branch_kpi (sale_date DATE, net_sales DOUBLE);"
+        )
+        user_prompt = "Summarize branch health: net sales, return rate %, and stockout count by branch"
+
+        verdict = leak_guard.classify_payload(system_prompt, user_prompt)
+        self.assertFalse(verdict["blocking"], verdict["reasons"])
+        self.assertEqual(verdict["verdict"], "clean")
+        for prov in sorted(CLOUD_PROVIDERS):
+            _assert_zero_data_egress(prov, system_prompt, user_prompt)
+
+        # Same guarantees on a second identical call (no history-dependent flapping).
+        for prov in sorted(CLOUD_PROVIDERS):
+            _assert_zero_data_egress(prov, system_prompt, user_prompt)
+
+    def test_shape_strong_detectors_still_block_inside_system_text(self):
+        """Trusting prompt prose must not weaken record-shaped detection."""
+        from providers import CLOUD_PROVIDERS, _assert_zero_data_egress
+
+        rows_json = '[{"sale_date": "2026-11-01", "net_sales": 98765.43, "branch_id": 12}]'
+        for prov in sorted(CLOUD_PROVIDERS):
+            with self.assertRaises(PermissionError):
+                _assert_zero_data_egress(prov, f"Context:\n{rows_json}", "Summarize this")
+
     def test_blocked_payload_writes_masked_incident_and_egress_record(self):
         import asyncio
         import json as _json
@@ -1628,6 +1752,78 @@ class AntiRepetitionAndComparisonChartTests(unittest.TestCase):
         s_avg = interpret_results("weekend vs weekday average daily net sales", cols, rows)
         self.assertIn("avg_daily_net_sales:", s_avg)
         self.assertIn("27.7k", s_avg)
+
+    def test_deterministic_stockout_risk_same_grain_and_unrounded_math(self):
+        import duckdb
+        from db_engine import MultiDBEngine
+        from ds_pipeline import is_stockout_risk_request, run_deterministic_stockout_risk
+
+        self.assertTrue(is_stockout_risk_request("Which branch-product combinations are at highest stockout risk given recent daily sales velocity?"))
+        self.assertTrue(is_stockout_risk_request("which brand and product combo has the highest risk of stockout?"))
+        self.assertFalse(is_stockout_risk_request("why is stockout risk 24.5 days?"))
+
+        iso = MultiDBEngine()
+        iso.con = duckdb.connect(":memory:")
+        iso.con.execute("CREATE TABLE dim_branch (branch_id INT, branch_code VARCHAR, branch_name VARCHAR)")
+        iso.con.execute("CREATE TABLE dim_product (product_id INT, brand VARCHAR, sku VARCHAR, product_name VARCHAR)")
+        iso.con.execute("CREATE TABLE fact_inventory_daily (snapshot_date DATE, branch_id INT, product_id INT, stock_on_hand INT, reorder_point INT)")
+        iso.con.execute("CREATE TABLE fact_sales_line (sale_date DATE, branch_id INT, product_id INT, quantity INT, is_return BOOLEAN)")
+        iso.con.execute("CREATE TABLE fact_purchase_order_line (branch_id INT, product_id INT, expected_date DATE, quantity INT)")
+
+        iso.con.execute("INSERT INTO dim_branch VALUES (131, 'BR-0131', 'Branch 131 South'), (25, 'BR-0025', 'Branch 25 North')")
+        iso.con.execute("INSERT INTO dim_product VALUES (9, 'MaxTech', 'SKU-00009', 'Max Headset #9'), (5, 'VenixGear', 'SKU-00005', 'Pro Sneakers #5')")
+        iso.con.execute("INSERT INTO fact_inventory_daily VALUES (DATE '2026-11-30', 131, 9, 7, 15), (DATE '2026-11-30', 25, 5, 5, 15), (DATE '2026-11-30', 131, 5, 95, 15)")
+        # Branch 131 / Product 9 sold 4 units in last 14d -> 7 / (4/14.0) = 24.5 days!
+        # Branch 25 / Product 5 sold 0 units (all 16 units of Product 5 were at Branch 131!)
+        iso.con.execute("INSERT INTO fact_sales_line VALUES (DATE '2026-11-20', 131, 9, 4, FALSE), (DATE '2026-11-21', 131, 5, 16, FALSE)")
+        # 14 units of Product 9 are on the way to Branch 131, due two days after the snapshot.
+        iso.con.execute("INSERT INTO fact_purchase_order_line VALUES (131, 9, DATE '2026-12-02', 14)")
+
+        iso.databases = {"test": {"tables": {
+            "dim_branch": {"columns": [], "row_count": 2},
+            "dim_product": {"columns": [], "row_count": 2},
+            "fact_inventory_daily": {"columns": [], "row_count": 3},
+            "fact_sales_line": {"columns": [], "row_count": 2},
+            "fact_purchase_order_line": {"columns": [
+                {"name": "branch_id", "type": "INTEGER"},
+                {"name": "product_id", "type": "INTEGER"},
+                {"name": "expected_date", "type": "DATE"},
+                {"name": "quantity", "type": "INTEGER"},
+            ], "row_count": 1},
+        }}}
+        iso._rebuild_schema()
+
+        # 1. Branch+Product grain: same-grain rate (7 / (4/14.0) = 24.5) and no pair is hidden.
+        res_bp = run_deterministic_stockout_risk(iso, "Which branch-product combinations are at highest stockout risk?")
+        self.assertTrue(res_bp["ok"], res_bp.get("error"))
+        cols = res_bp["columns"]
+        i_b, i_p = cols.index("branch_id"), cols.index("product_id")
+        i_days, i_status = cols.index("estimated_days_remaining"), cols.index("risk_status")
+        i_inbound = cols.index("inbound_qty")
+        rows = {(r[i_b], r[i_p]): r for r in res_bp["rows"]}
+
+        # Branch 25 / Product 5 has zero branch sales: it must still be listed, with a status.
+        self.assertIn((25, 5), rows)
+        self.assertEqual(rows[(25, 5)][i_status], "NO_SALES")
+        self.assertIsNone(rows[(25, 5)][i_days])
+        # The open order is detected and added to the days of cover: (7 + 14) / (4/14.0) = 73.5
+        self.assertTrue(res_bp["has_open_orders"])
+        self.assertEqual(rows[(131, 9)][i_inbound], 14)
+        self.assertEqual(rows[(131, 9)][i_days], 73.5)
+
+        # 2. Brand+Product grain: stock (5+95=100) and sales (16) summed company-wide.
+        res_brand = run_deterministic_stockout_risk(iso, "which brand and product combo has the highest risk of stockout?")
+        self.assertTrue(res_brand["ok"], res_brand.get("error"))
+        bcols = res_brand["columns"]
+        b_i_p, b_i_days = bcols.index("product_id"), bcols.index("estimated_days_remaining")
+        b_i_stock = bcols.index("stock_on_hand")
+        brows = {r[b_i_p]: r for r in res_brand["rows"]}
+        self.assertEqual(brows[5][b_i_stock], 100)
+        self.assertEqual(brows[5][b_i_days], 87.5)
+        # Product 9 keeps its open order: (7 + 14) / (4/14.0) = 73.5
+        self.assertEqual(brows[9][b_i_stock], 7)
+        self.assertEqual(brows[9][b_i_days], 73.5)
+        iso.con.close()
 
 
 if __name__ == "__main__":

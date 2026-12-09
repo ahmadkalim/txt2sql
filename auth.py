@@ -332,6 +332,49 @@ def user_count() -> int:
             con.close()
 
 
+LOCAL_OPERATOR_USERNAME = "local-operator"
+
+
+def ensure_local_operator() -> dict[str, Any]:
+    """Built-in administrator used while sign-in is disabled (AUTH_REQUIRED=0).
+
+    The row is created with a random, discarded password, so it can never be used
+    to sign in: setting AUTH_REQUIRED=1 closes the console again immediately.
+    """
+    uname = os.environ.get("AUTH_OPERATOR_USER", LOCAL_OPERATOR_USERNAME).strip().lower() or LOCAL_OPERATOR_USERNAME
+    with _AUTH_LOCK:
+        con = _connect()
+        try:
+            row = con.execute(f"{_USER_SELECT} WHERE username = ?", (uname,)).fetchone()
+            if row and not int(row[4]):
+                con.execute("UPDATE users SET is_active = 1 WHERE id = ?", (row[0],))
+                con.commit()
+                row = con.execute(f"{_USER_SELECT} WHERE username = ?", (uname,)).fetchone()
+        finally:
+            con.close()
+    if row:
+        return _user_dict(row)
+    try:
+        return create_user(
+            username=uname,
+            password=secrets.token_urlsafe(32),
+            role="admin",
+            display_name="Local Administrator",
+            auth_source="sign-in-disabled",
+        )
+    except ValueError:
+        # Another worker created it between our read and insert.
+        with _AUTH_LOCK:
+            con = _connect()
+            try:
+                row = con.execute(f"{_USER_SELECT} WHERE username = ?", (uname,)).fetchone()
+            finally:
+                con.close()
+        if row:
+            return _user_dict(row)
+        raise
+
+
 def ensure_env_admin() -> bool:
     """If AUTH_ADMIN_PASSWORD is set and 0 users exist, create the initial admin safely."""
     pw = os.environ.get("AUTH_ADMIN_PASSWORD", "").strip()

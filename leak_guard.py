@@ -35,10 +35,20 @@ _PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d{1,3}[\s.\-]?)?(?:\(\d{2,4}\)|\d{2,4})[\
 _PIPE_TABLE_LINE_RE = re.compile(r"^\s*\|.+\|\s*$")
 _SEP_ROW_RE = re.compile(r"^[\s|:\-+=_]+$")
 
-# `name: value` / `name = value` where the value is a number, date, or short quoted literal.
+# `column_name: value` / `column_name = value` where the value is a number or date.
+# The key must be a bare identifier (no spaces) and the value must be cell-like, so ordinary
+# prose such as "follow-up challenges ('are you sure?', 'verify')" is never a key/value dump.
 _KV_PAIR_RE = re.compile(
-    r"[\w .%/-]{1,40}\s*[:=]\s*"
-    r"(?:[-+]?\d[\d.,]*%?|\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?|'[^']{0,60}'|\"[^\"\\]{0,60}\")"
+    r"(?<![\w.])([A-Za-z_][A-Za-z0-9_.]{0,39})\s*[:=]\s*"
+    r"(?:[-+]?\d[\d.,]*%?|\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)"
+)
+
+# The app's own conversation-context lines (`Turn 3 User: ...`, `Turn 2 Prior SQL ...`).
+# SQL text and schema text are explicitly allowed to reach a cloud model, so a SQL body is
+# never treated as pasted rows just because it contains numbers.
+_CTX_LINE_RE = re.compile(r"^\s*turn\s+\d+\s+(?:user|prior\s+sql)\b", re.IGNORECASE)
+_SQL_BODY_RE = re.compile(
+    r"\b(?:WITH|SELECT)\b[\s\S]*\b(?:AS\s*\(|FROM|GROUP\s+BY|ORDER\s+BY)\b", re.IGNORECASE
 )
 
 # Anchored SQL statement/clause lines: only skip lines that actually BEGIN as SQL syntax,
@@ -241,7 +251,7 @@ def _kv_finding(text: str, source: str) -> dict[str, Any] | None:
     lines = [ln for ln in (text or "").splitlines() if ln.strip()]
     hot: list[tuple[str, int]] = []
     for ln in lines:
-        if _SQL_LINE_RE.search(ln):
+        if _is_sql_or_context_line(ln):
             continue
         pairs = len(_KV_PAIR_RE.findall(ln))
         if pairs < 3:
@@ -263,6 +273,17 @@ def _kv_finding(text: str, source: str) -> dict[str, Any] | None:
             sample=ln, detail=f"one line carrying {pairs} `column: value` pairs",
         )
     return None
+
+
+def _is_sql_or_context_line(line: str) -> bool:
+    """True for SQL statements, schema text and the app's own history lines.
+
+    These are instruction text, not query results, so they never count as a data leak.
+    """
+    s = line or ""
+    if _SQL_LINE_RE.search(s) or _CTX_LINE_RE.search(s):
+        return True
+    return bool(_SQL_BODY_RE.search(s))
 
 
 def _is_pipe_table_data_line(line: str) -> bool:
@@ -287,7 +308,7 @@ def _scan(text: str, source: str) -> list[dict[str, Any]]:
     rows: list[tuple[str, list[str]]] = []
     pipe_rows: list[tuple[str, list[str]]] = []
     for ln in text.splitlines():
-        if _SQL_LINE_RE.search(ln):
+        if _is_sql_or_context_line(ln):
             continue
         if is_tabular_data_line(ln):
             rows.append((ln, _cells(ln)))
@@ -332,17 +353,40 @@ def _scan(text: str, source: str) -> list[dict[str, Any]]:
     return findings
 
 
+# Detectors that describe *shape* and can therefore be fooled by the app's own prompt prose
+# (numbered instructions, `label: value` phrasing, SQL after a label). Those are advisory
+# when they fire on server-authored system text, never a reason to withhold a request.
+_ADVISORY_IN_SYSTEM = {"tabular_rows", "key_value_dump"}
+# Shape-strong detectors stay blocking everywhere, because they only fire on real data shapes.
+
+
 def classify_payload(system: str = "", user: str = "") -> dict[str, Any]:
     """Inspect a full outbound payload and decide whether it carries confidential data.
 
+    Trust boundary: `system` is composed by this server (instructions, DDL, sanitized
+    history, reference SQL) and cannot carry user rows, so prose-shaped findings there are
+    downgraded to "advisory". Real record shapes (JSON records, box tables, PII blocks,
+    pasted execution traces) still block wherever they appear, and any finding in `user`
+    blocks exactly as before.
+
     Returns {"verdict": "clean"|"suspect"|"leak", "blocking": bool, "findings": [...],
-    "reasons": [...], "scanned_chars": int}. Only "leak" blocks the network call.
+    "reasons": [...], "advisory": bool, "scanned_chars": int}.
+    Only "leak" blocks the network call.
     """
     findings: list[dict[str, Any]] = []
     for source, text in (("system", system or ""), ("user", user or "")):
-        findings.extend(_scan(text, source))
+        for finding in _scan(text, source):
+            if (
+                source == "system"
+                and finding["detector"] in _ADVISORY_IN_SYSTEM
+                and finding["severity"] == "leak"
+            ):
+                finding["severity"] = "advisory"
+                finding["detail"] = f"{finding['detail']} (server-authored prompt text, not user data)"
+            findings.append(finding)
     blocking = [f for f in findings if f["severity"] == "leak"]
     suspect = [f for f in findings if f["severity"] == "suspect"]
+    advisory = [f for f in findings if f["severity"] == "advisory"]
     verdict = "leak" if blocking else ("suspect" if suspect else "clean")
     reasons = [
         f"{f['source']} payload: {f['detector']} ({f['detail']})"
@@ -353,5 +397,6 @@ def classify_payload(system: str = "", user: str = "") -> dict[str, Any]:
         "blocking": bool(blocking),
         "findings": findings,
         "reasons": reasons,
+        "advisory": bool(advisory),
         "scanned_chars": len(system or "") + len(user or ""),
     }

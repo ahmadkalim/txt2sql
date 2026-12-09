@@ -83,19 +83,416 @@ def is_growth_question(text: str) -> bool:
 
 
 def is_ds_prediction_request(text: str) -> bool:
+    """True for a forecast request, even when it also asks for an explanation.
+
+    Gate order matters for consistency: a stated horizon ("next 30 days") wins over the
+    diagnostic keyword list, so "predict the next 30 days … and explain the trend" is not
+    silently demoted to a chat/SQL answer. Genuine follow-up analysis of an existing
+    forecast ("why is it low?", "query staging.…", "compare June and July") still is not a
+    prediction request.
+    """
     q = text.strip()
-    # Never hijack diagnostic, inspection, comparison, or SQL-aggregation prompts
+    if not re.search(r"\b(predict\w*|forecast\w*|project\s+next|run\s+ml|train\s+model)\b", q, re.I):
+        return False
     if re.search(
-        r"\b(why\b|explain\b|wrong\b|low\b|show\s+all|list\s+all|by\s+month|from\s+staging\.|query\s+staging\.|inspect\b|compar\w*|coinciding|difference\b)",
+        r"\b(why\b|wrong\b|show\s+all|list\s+all|by\s+month|from\s+staging\.|query\s+staging\.|inspect\b|coinciding)\b",
         q,
         re.I,
     ):
         return False
-    return bool(re.search(r"\b(predict\w*|forecast\w*|project\s+next|run\s+ml|train\s+model)\b", q, re.I))
+    if re.search(
+        r"\b(?:next|coming|following|another|for\s+the\s+next|upcoming)\s+\d+\s+(?:day|week|month|quarter|year)s?\b",
+        q,
+        re.I,
+    ):
+        return True
+    if re.search(r"\b(compar\w*|difference\b)", q, re.I):
+        return False
+    return True
 
 
 def wants_chart(text: str) -> bool:
     return bool(re.search(r"\b(plot|chart|graph|visuali[sz]e|trend|forecast|predict)\b", text, re.I))
+
+
+def is_stockout_risk_request(text: str) -> bool:
+    q = text.strip()
+    if re.search(r"\b(why\b|explain\s+why|how\s+is\s+it\s+calculated|already\s+stocked\s+out|out\s+of\s+stock\s+count)\b", q, re.I):
+        return False
+    return bool(
+        re.search(
+            r"\b(stock\s*out\s*risk|stockout\s*risk|risk\s+of\s+stock\s*out|days\s+(?:of\s+)?(?:inventory|supply|stock)\s+remaining)\b",
+            q,
+            re.I,
+        )
+    )
+
+
+DEFAULT_LEAD_TIME_DAYS = 3
+_RISK_LIMIT_DEFAULT = 100
+_RISK_LIMIT_MAX = 500
+
+_ORDERS_TABLE_HINTS = re.compile(r"(purchase|\bpo\b|_po_|order|inbound|in_transit|shipment|delivery|replenish)", re.I)
+_ORDER_QTY_COLS = ("quantity", "qty", "units", "ordered_qty", "open_qty", "open_quantity", "qty_ordered", "quantity_open")
+_ORDER_ETA_COLS = (
+    "expected_date", "expected_arrival", "expected_delivery", "eta", "delivery_date",
+    "arrival_date", "due_date", "promised_date", "ship_date", "arrive_date",
+)
+_ORDER_PRODUCT_COLS = ("product_id", "sku", "item_id", "product", "item")
+_ORDER_BRANCH_COLS = ("branch_id", "store_id", "location_id", "branch", "store")
+
+
+def _detect_open_orders(db_engine: MultiDBEngine) -> dict[str, Any] | None:
+    """Find a table that holds ordered-but-not-yet-delivered stock, if the workspace has one.
+
+    The days-of-cover formula can only see stock. Without this table it cannot know that a
+    delivery is already on its way, which is exactly what decides the top of a risk list.
+    """
+    for tbl, info in db_engine.schema.items():
+        if tbl.startswith("staging."):
+            continue
+        cols = {c["name"].lower(): c["name"] for c in (info.get("columns") or [])}
+        if not cols or not _ORDERS_TABLE_HINTS.search(tbl):
+            continue
+        qty = next((cols[c] for c in _ORDER_QTY_COLS if c in cols), None)
+        eta = next((cols[c] for c in _ORDER_ETA_COLS if c in cols), None)
+        prod = next((cols[c] for c in _ORDER_PRODUCT_COLS if c in cols), None)
+        if not (qty and eta and prod):
+            continue
+        branch = next((cols[c] for c in _ORDER_BRANCH_COLS if c in cols), None)
+        return {"table": tbl, "qty": qty, "eta": eta, "product": prod, "branch": branch}
+    return None
+
+
+def _count_zero_stock(db_engine: MultiDBEngine, product_only_grain: bool) -> int:
+    """Count pairs already at zero stock at the latest snapshot (they are not a forecast)."""
+    key = "product_id" if product_only_grain else "branch_id, product_id"
+    sql = f"""
+SELECT COUNT(*) AS n FROM (
+    SELECT {key}, SUM(stock_on_hand) AS stock
+    FROM fact_inventory_daily
+    WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM fact_inventory_daily)
+    GROUP BY {key}
+    HAVING SUM(stock_on_hand) <= 0
+)
+""".strip()
+    ok, _sql, _cols, rows, _err = db_engine.guardrail_and_execute(sql)
+    if not ok or not rows:
+        return 0
+    return int(rows[0][0] or 0)
+
+
+def _stock_follows_sales(db_engine: MultiDBEngine, has_return_flag: bool) -> float | None:
+    """Correlation between the daily drop in stock and the quantity sold that day.
+
+    Real inventory moves down when it sells. If this number sits near zero, the stock column
+    is not driven by the sales column, and days of cover is a guess about a number that does
+    not follow the sales it was divided by. The answer must say so instead of sounding sure.
+    """
+    ret = "AND is_return = FALSE" if has_return_flag else ""
+    sql = f"""
+WITH inv AS (
+    SELECT snapshot_date, branch_id, product_id, stock_on_hand,
+           LAG(stock_on_hand) OVER (PARTITION BY branch_id, product_id ORDER BY snapshot_date) AS prev
+    FROM fact_inventory_daily
+    WHERE snapshot_date >= (SELECT MAX(snapshot_date) - INTERVAL 60 DAY FROM fact_inventory_daily)
+),
+sal AS (
+    SELECT sale_date, branch_id, product_id, SUM(quantity) AS qty
+    FROM fact_sales_line
+    WHERE sale_date >= (SELECT MAX(snapshot_date) - INTERVAL 60 DAY FROM fact_inventory_daily) {ret}
+    GROUP BY sale_date, branch_id, product_id
+)
+SELECT COUNT(*) AS n, CORR(i.prev - i.stock_on_hand, COALESCE(s.qty, 0)) AS c
+FROM inv AS i
+LEFT JOIN sal AS s
+       ON s.sale_date = i.snapshot_date
+      AND s.branch_id = i.branch_id
+      AND s.product_id = i.product_id
+WHERE i.prev IS NOT NULL
+""".strip()
+    ok, _sql, _cols, rows, _err = db_engine.guardrail_and_execute(sql)
+    if not ok or not rows or not rows[0]:
+        return None
+    n, c = rows[0][0], rows[0][1]
+    if not n or n < 200 or c is None:
+        return None
+    return float(c)
+
+
+def _build_stockout_sql(
+    *,
+    win_days: int,
+    limit_n: int,
+    lead_days: int,
+    orders: dict[str, Any] | None,
+    product_only_grain: bool,
+    has_return_flag: bool,
+) -> str:
+    """Build the risk query for one grain, with optional inbound orders.
+
+    Design rules:
+      - never drop a pair: LEFT JOINs keep zero-stock pairs and pairs with no sales,
+      - never divide by zero: a pair without any sales gets a NULL rate and a status,
+      - days = (stock + incoming) / rate, computed unrounded before rounding for display,
+      - rate falls back to the whole loaded history when the window has no sales,
+    """
+    ret = "sl.is_return = FALSE AND" if has_return_flag else ""
+
+    if product_only_grain:
+        inv = """inv AS (
+    SELECT fi.product_id,
+           SUM(fi.stock_on_hand) AS stock_on_hand,
+           MAX(fi.reorder_point) AS reorder_point
+    FROM fact_inventory_daily AS fi, snap
+    WHERE fi.snapshot_date = snap.d AND fi.stock_on_hand IS NOT NULL
+    GROUP BY fi.product_id
+),"""
+        vel = f"""vel AS (
+    SELECT sl.product_id,
+           SUM(CASE WHEN {ret} sl.sale_date > sale.d - INTERVAL '{win_days}' DAY THEN sl.quantity ELSE 0 END) AS recent_qty,
+           SUM(CASE WHEN {ret} sl.sale_date <= sale.d THEN sl.quantity ELSE 0 END) AS long_qty
+    FROM fact_sales_line AS sl, sale
+    GROUP BY sl.product_id
+),"""
+        branch_cols = ""
+        branch_join = ""
+    else:
+        inv = """inv AS (
+    SELECT fi.branch_id, fi.product_id,
+           SUM(fi.stock_on_hand) AS stock_on_hand,
+           MAX(fi.reorder_point) AS reorder_point
+    FROM fact_inventory_daily AS fi, snap
+    WHERE fi.snapshot_date = snap.d AND fi.stock_on_hand IS NOT NULL
+    GROUP BY fi.branch_id, fi.product_id
+),"""
+        vel = f"""vel AS (
+    SELECT sl.branch_id, sl.product_id,
+           SUM(CASE WHEN {ret} sl.sale_date > sale.d - INTERVAL '{win_days}' DAY THEN sl.quantity ELSE 0 END) AS recent_qty,
+           SUM(CASE WHEN {ret} sl.sale_date <= sale.d THEN sl.quantity ELSE 0 END) AS long_qty
+    FROM fact_sales_line AS sl, sale
+    GROUP BY sl.branch_id, sl.product_id
+),"""
+        branch_cols = "s.branch_id, b.branch_code, b.branch_name,\n       "
+        branch_join = "\nLEFT JOIN dim_branch AS b ON s.branch_id = b.branch_id"
+
+    inv_cols = "i.product_id" if product_only_grain else "i.branch_id, i.product_id"
+    sel_keys = "r.product_id" if product_only_grain else "r.branch_id, r.product_id"
+
+    if orders:
+        q = quote_ident(orders["qty"])
+        e = quote_ident(orders["eta"])
+        p = quote_ident(orders["product"])
+        b = quote_ident(orders["branch"]) if orders.get("branch") else "NULL"
+        in_sel = "product_id" if product_only_grain else "branch_id, product_id"
+        inbound_cte = f"""
+open_raw AS (
+    SELECT {b} AS branch_id,
+           {p} AS product_id,
+           TRY_CAST({e} AS DATE) AS eta,
+           COALESCE(TRY_CAST({q} AS DOUBLE), 0) AS qty
+    FROM {quote_ident(orders['table'])}
+),
+inbound AS (
+    SELECT {in_sel}, MIN(eta) AS eta, SUM(qty) AS inbound_qty
+    FROM open_raw
+    WHERE eta >= (SELECT d FROM snap) AND qty > 0
+    GROUP BY {in_sel}
+),"""
+        on = "r.product_id = ob.product_id" if product_only_grain else (
+            "r.branch_id = ob.branch_id AND r.product_id = ob.product_id"
+        )
+        inbound_join = f"\nLEFT JOIN inbound AS ob ON {on}"
+        # A delivery that lands after the stock is gone does not prevent the stockout, so it
+        # must not extend the days of cover. Only an arrival inside the cover window counts,
+        # and then the remaining cover is recomputed once from the delivered quantity.
+        days_expr = """CASE
+           WHEN r.avg_daily_sales IS NULL THEN NULL
+           WHEN ob.eta IS NULL THEN r.stock_on_hand / r.avg_daily_sales
+           WHEN DATE_DIFF('day', (SELECT d FROM snap), ob.eta) >= r.stock_on_hand / r.avg_daily_sales
+               THEN r.stock_on_hand / r.avg_daily_sales
+           ELSE DATE_DIFF('day', (SELECT d FROM snap), ob.eta)
+                + (r.stock_on_hand - r.avg_daily_sales * DATE_DIFF('day', (SELECT d FROM snap), ob.eta)
+                   + ob.inbound_qty) / r.avg_daily_sales
+       END"""
+        inbound_expr = "COALESCE(ob.inbound_qty, 0)"
+        eta_expr = "ob.eta"
+    else:
+        inbound_cte = ""
+        inbound_join = ""
+        days_expr = "CASE WHEN r.avg_daily_sales > 0 THEN r.stock_on_hand / r.avg_daily_sales END"
+        inbound_expr = "0"
+        eta_expr = "CAST(NULL AS DATE)"
+
+    return f"""
+WITH snap AS (
+    SELECT MAX(snapshot_date) AS d FROM fact_inventory_daily
+),
+sale AS (
+    SELECT MAX(sale_date) AS d FROM fact_sales_line
+),
+{inv}
+{vel}{inbound_cte}
+rate AS (
+    SELECT {inv_cols}, i.stock_on_hand, i.reorder_point,
+           COALESCE(v.recent_qty, 0) AS recent_qty,
+           CASE WHEN COALESCE(v.recent_qty, 0) > 0 THEN v.recent_qty / {float(win_days)}
+                WHEN COALESCE(v.long_qty, 0) > 0 THEN v.long_qty / 90.0
+                ELSE NULL END AS avg_daily_sales
+    FROM inv AS i
+    LEFT JOIN vel AS v ON i.product_id = v.product_id{' AND i.branch_id = v.branch_id' if not product_only_grain else ''}
+),
+scored AS (
+    SELECT {sel_keys}, r.stock_on_hand, r.reorder_point, r.recent_qty,
+           {inbound_expr} AS inbound_qty,
+           {eta_expr} AS next_delivery_date,
+           r.avg_daily_sales,
+           {days_expr} AS estimated_days_remaining
+    FROM rate AS r{inbound_join}
+)
+SELECT
+    {branch_cols}s.product_id,
+    p.sku,
+    p.product_name,
+    s.stock_on_hand,
+    s.inbound_qty,
+    s.next_delivery_date,
+    s.reorder_point,
+    ROUND(s.avg_daily_sales, 2) AS avg_daily_sales,
+    ROUND(s.estimated_days_remaining, 1) AS estimated_days_remaining,
+    CASE
+        WHEN s.stock_on_hand <= 0 THEN 'OUT_OF_STOCK'
+        WHEN s.recent_qty = 0 AND s.estimated_days_remaining IS NULL THEN 'NO_SALES'
+        WHEN s.recent_qty = 0 THEN 'NO_RECENT_SALES'
+        WHEN s.estimated_days_remaining IS NULL THEN 'NO_RATE'
+        WHEN s.estimated_days_remaining <= {int(lead_days)} THEN 'RUNS_OUT_BEFORE_LEAD_TIME'
+        WHEN s.estimated_days_remaining <= {int(lead_days) + 7} THEN 'CRITICAL'
+        WHEN s.estimated_days_remaining <= {int(lead_days) + 18} THEN 'WATCH'
+        ELSE 'OK'
+    END AS risk_status
+FROM scored AS s
+LEFT JOIN dim_product AS p ON s.product_id = p.product_id{branch_join}
+WHERE s.stock_on_hand > 0
+ORDER BY
+    CASE WHEN s.stock_on_hand <= 0 THEN 0 ELSE 1 END,
+    s.estimated_days_remaining ASC NULLS LAST,
+    s.stock_on_hand ASC
+LIMIT {limit_n}
+""".strip()
+
+
+def run_deterministic_stockout_risk(db_engine: MultiDBEngine, request_text: str) -> dict[str, Any]:
+    """Score stockout risk per pair: days of cover, incoming deliveries, and an honest status.
+
+    Unlike a plain `stock / average_daily_sales`, this keeps every pair in the answer:
+    pairs already at zero get status OUT_OF_STOCK, pairs with no recent sale get
+    NO_RECENT_SALES (rate taken from the whole history), and a detected open-order table
+    adds deliveries that are already on their way.
+    """
+    needed = {"fact_inventory_daily", "fact_sales_line", "dim_branch", "dim_product"}
+    missing = sorted(needed - set(db_engine.schema.keys()))
+    if missing:
+        return {
+            "ok": False,
+            "error": "Required tables are not loaded: " + ", ".join(missing) + ".",
+            "notes": ["Missing tables: " + ", ".join(missing) + "."],
+        }
+
+    required_cols = {
+        "fact_inventory_daily": ("snapshot_date", "branch_id", "product_id", "stock_on_hand"),
+        "fact_sales_line": ("sale_date", "branch_id", "product_id", "quantity"),
+    }
+    for tbl, cols in required_cols.items():
+        have = {c["name"].lower() for c in (db_engine.schema.get(tbl, {}).get("columns") or [])}
+        absent = [c for c in cols if c not in have]
+        if have and absent:
+            return {
+                "ok": False,
+                "error": f"Table {tbl} is missing column(s): {', '.join(absent)}.",
+                "notes": [f"Table {tbl} has columns: {', '.join(sorted(have))}."],
+            }
+
+    m_lim = re.search(r"\b(?:top|limit|first)\s+(\d+)\b", request_text, re.I)
+    limit_n = min(_RISK_LIMIT_MAX, max(1, int(m_lim.group(1)))) if m_lim else _RISK_LIMIT_DEFAULT
+
+    m_days = re.search(r"\b(\d+)\s*[- ]?day", request_text, re.I)
+    win_days = min(90, max(1, int(m_days.group(1)))) if m_days else 14
+
+    m_lead = re.search(r"lead\s*time\s*(?:of|is|=|:)?\s*(\d+)\s*day", request_text, re.I)
+    lead_days = min(60, max(0, int(m_lead.group(1)))) if m_lead else DEFAULT_LEAD_TIME_DAYS
+
+    q_low = request_text.lower()
+    product_only_grain = bool(re.search(r"\bbrand\b", q_low) and not re.search(r"\bbranch\b|\bstore\b", q_low))
+
+    sales_cols = {c["name"].lower() for c in (db_engine.schema.get("fact_sales_line", {}).get("columns") or [])}
+    has_return_flag = ("is_return" in sales_cols) if sales_cols else True
+    orders = _detect_open_orders(db_engine)
+    sql = _build_stockout_sql(
+        win_days=win_days,
+        limit_n=limit_n,
+        lead_days=lead_days,
+        orders=orders,
+        product_only_grain=product_only_grain,
+        has_return_flag=has_return_flag,
+    )
+    grain_label = (
+        "brand + product (company-wide stock ÷ company-wide velocity)"
+        if product_only_grain
+        else "branch + product (branch stock ÷ branch velocity)"
+    )
+
+    ok, safe_sql, cols, rows, err = db_engine.guardrail_and_execute(sql)
+    if not ok:
+        return {"ok": False, "error": err, "sql": safe_sql, "notes": []}
+
+    i_status = cols.index("risk_status") if "risk_status" in cols else len(cols) - 1
+    n_quiet = sum(1 for r in rows if str(r[i_status]) in ("NO_RECENT_SALES", "NO_SALES"))
+    n_out = _count_zero_stock(db_engine, product_only_grain)
+    n_soon = sum(1 for r in rows if str(r[i_status]) == "RUNS_OUT_BEFORE_LEAD_TIME")
+    n_crit = sum(1 for r in rows if str(r[i_status]) == "CRITICAL")
+
+    notes: list[str] = []
+    if orders:
+        notes.append(
+            f"Incoming deliveries were included from {orders['table']} "
+            f"({orders['qty']} by {orders['eta']}), so days of cover counts stock plus stock on the way."
+        )
+    else:
+        notes.append(
+            "No open-order table was found, so incoming deliveries are not in this score. "
+            "A delivery already on its way will look like it does not exist."
+        )
+    notes.append(f"Lead time assumed {lead_days} day(s); ask with 'lead time of N days' to change it.")
+    if n_out:
+        notes.append(
+            f"{n_out} pair(s) are already at zero stock. They are not in this list: they need a "
+            "restock now, not a forecast."
+        )
+    if n_quiet:
+        notes.append(f"{n_quiet} pair(s) sold nothing in the window; their rate uses the full history instead of being dropped.")
+    if n_soon:
+        notes.append(f"{n_soon} pair(s) run out before a new order could arrive (status RUNS_OUT_BEFORE_LEAD_TIME).")
+    corr = _stock_follows_sales(db_engine, has_return_flag)
+    if corr is not None and abs(corr) < 0.1:
+        notes.append(
+            f"Stock in this file does not follow sales (correlation {corr:+.2f} between the daily stock "
+            "change and the quantity sold). Days of cover is then a rough guess, not a forecast. Check "
+            "that the snapshots hold closing stock and cover the same days as the sales."
+        )
+    if not n_out and not n_soon and not n_crit:
+        notes.append("No pair is inside its lead time right now.")
+
+    return {
+        "ok": True,
+        "sql": safe_sql,
+        "columns": cols,
+        "rows": rows,
+        "grain": grain_label,
+        "window_days": win_days,
+        "lead_time_days": lead_days,
+        "has_open_orders": bool(orders),
+        "notes": notes,
+    }
 
 
 # ---------------------------------------------------------------------------

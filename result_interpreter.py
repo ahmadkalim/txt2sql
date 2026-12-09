@@ -23,6 +23,15 @@ _CHANGE_INTENT = re.compile(
     r"change|improv\w*|worse|better|down|up\b|momentum)",
     re.I,
 )
+_BOTTOM_INTENT = re.compile(
+    r"(bottom|lowest|smallest|fewest|least|worst|weakest|slowest|underperform\w*)",
+    re.I,
+)
+# A limited list cannot state a true share of the whole, so only say it when asked.
+_SHARE_INTENT = re.compile(
+    r"(share|percent|proportion|mix|split|contribution)",
+    re.I,
+)
 
 
 def _is_num(v: Any) -> bool:
@@ -132,31 +141,54 @@ def _direction(v: float) -> str:
     return "was flat"
 
 
-def _rank(columns: list[str], rows: list[list[Any]], label: int, key: int, change: bool) -> str:
-    """Top 3 by `key`, with share of total (when non-negative) and lead over #2."""
+def _rank(
+    columns: list[str],
+    rows: list[list[Any]],
+    label: int,
+    key: int,
+    change: bool,
+    bottom: bool = False,
+    share: bool = False,
+) -> str:
+    """Top 3 by `key`, with share of total (only when asked) and lead over #2."""
     name = columns[key]
     is_pct = bool(_PERCENT_NAME.search(name or ""))
     pairs = [(str(_cell(r, label)), float(_cell(r, key))) for r in rows if _is_num(_cell(r, key))]
     if len(pairs) < 2:
         return ""
     losses = change and all(v <= 0 for _, v in pairs)
-    ordered = sorted(pairs, key=lambda p: p[1], reverse=not losses)
+    # Respect a bottom-N question: the engine returns those rows in ascending order.
+    ascending = (
+        bottom
+        and not losses
+        and len(pairs) >= 2
+        and all(pairs[i][1] <= pairs[i + 1][1] for i in range(len(pairs) - 1))
+        and pairs[0][1] < pairs[-1][1]
+    )
+    ordered = pairs if ascending else sorted(pairs, key=lambda p: p[1], reverse=not losses)
     head = ordered[:3]
     total = sum(v for _, v in pairs)
     all_non_neg = all(v >= 0 for _, v in pairs)
     if is_pct:
         shown = " · ".join(f"{nm} {_pct(v)}" for nm, v in head)
-    elif change or not all_non_neg or total <= 0:
+    elif change or not all_non_neg or total <= 0 or not share:
         shown = " · ".join(f"{nm} {_fmt(v)}" for nm, v in head)
     else:
         shown = " · ".join(
             f"{nm} {_fmt(v)} ({(v / total * 100.0):.0f}% of total)" for nm, v in head
         )
-    verb = "Biggest drop" if losses else ("Biggest gain" if change else f"Largest {name}")
+    if ascending:
+        verb = f"Smallest {name}"
+    else:
+        verb = "Biggest drop" if losses else ("Biggest gain" if change else f"Largest {name}")
     out = f"{verb}: {shown}."
-    if not change and not is_pct and all_non_neg and len(ordered) >= 2 and ordered[1][1] > 0:
-        gap = (ordered[0][1] / ordered[1][1] - 1.0) * 100.0
-        out += f" {ordered[0][0]} leads {ordered[1][0]} by {gap:.1f}%."
+    if not change and not is_pct and all_non_neg and len(ordered) >= 2:
+        if ascending and ordered[0][1] > 0:
+            gap = (ordered[1][1] / ordered[0][1] - 1.0) * 100.0
+            out += f" {ordered[1][0]} is above {ordered[0][0]} by {gap:.1f}%."
+        elif ordered[1][1] > 0:
+            gap = (ordered[0][1] / ordered[1][1] - 1.0) * 100.0
+            out += f" {ordered[0][0]} leads {ordered[1][0]} by {gap:.1f}%."
     return out
 
 
@@ -282,7 +314,9 @@ def interpret_results(question: str, columns: list[str], rows: list[list[Any]]) 
     elif 2 <= n <= 25 and label is not None and temporal is None and measure is not None:
         intent = bool(_CHANGE_INTENT.search(question or ""))
         key = change if (intent and change is not None) else measure
-        out = _rank(columns, rows, label, key, change=(key == change))
+        bottom = bool(_BOTTOM_INTENT.search(question or ""))
+        share = bool(_SHARE_INTENT.search(question or ""))
+        out = _rank(columns, rows, label, key, change=(key == change), bottom=bottom, share=share)
     elif temporal is not None and measure is not None:
         uniq = len({_iso_date(r[temporal]) for r in rows if temporal < len(r)})
         if uniq == n:

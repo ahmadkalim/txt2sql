@@ -26,6 +26,7 @@ _ROOT = Path(_TMP.name)
 (_ROOT / "uploads").mkdir(parents=True, exist_ok=True)
 
 _ENV = {
+    "AUTH_REQUIRED": "1",
     "ALLOW_OPEN_BOOTSTRAP": "1",
     "AUTH_SECRET": "test-secret-value-that-is-long-enough-1234",
     "AUDIT_STORE_PROMPTS": "0",
@@ -120,6 +121,21 @@ class PublicSurfaceTests(ApiTestCase):
 
     def test_sso_is_404_when_unconfigured(self):
         self.assertEqual(_new_client().get("/api/auth/sso/login").status_code, 404)
+
+
+class SignInDisabledTests(unittest.TestCase):
+    """AUTH_REQUIRED=0 (the shipped default): no sign-in screen, local administrator."""
+
+    def test_console_opens_without_sign_in(self):
+        with patch.dict(os.environ, {"AUTH_REQUIRED": "0"}):
+            client = _new_client()
+            status = client.get("/api/auth/status").json()
+            self.assertFalse(status["auth_required"])
+            self.assertTrue(status["authenticated"])
+            self.assertEqual(status["user"]["role"], "admin")
+            self.assertNotIn("password_hash", status["user"])
+            self.assertEqual(client.get("/api/databases").status_code, 200)
+            self.assertEqual(client.get("/api/catalog").status_code, 200)
 
 
 class AuthFlowTests(ApiTestCase):

@@ -90,7 +90,6 @@ textarea:focus{border-color:var(--accent);}
     <button class="btn" id="btn-new-chat">🗑️ New Chat</button>
     <button class="btn" id="btn-admin" style="display:none;">👥 Org Admin</button>
     <button class="btn primary" id="btn-settings" style="display:none;">⚙️ Settings &amp; Keys</button>
-    <button class="btn" id="btn-logout" style="display:none;">Sign Out</button>
   </header>
 
   <aside>
@@ -237,7 +236,7 @@ textarea:focus{border-color:var(--accent);}
       </div>
       <div id="test-results" style="display:flex;flex-direction:column;gap:6px;"></div>
 
-      <div style="border-top:1px solid var(--border);margin-top:14px;padding-top:12px;">
+      <div id="security-panel" style="display:none;border-top:1px solid var(--border);margin-top:14px;padding-top:12px;">
         <div class="sec-title">🔐 My Security</div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <input type="password" id="sec-cur" placeholder="Current password" style="flex:1;min-width:140px;">
@@ -287,41 +286,12 @@ textarea:focus{border-color:var(--accent);}
   </div>
 </div>
 
-<!-- Login / Bootstrap Modal -->
-<div id="auth-modal" class="modal-backdrop" style="z-index:200;">
-  <div class="mbox" style="max-width:440px;">
-    <div class="mhdr">
-      <span id="auth-title">🔐 Sign In — SQL &amp; Analytics Console</span>
-    </div>
-    <div class="mbody">
-      <div id="auth-subtitle" style="font-size:12px;color:var(--text2);"></div>
-      <div>
-        <div class="sec-title">Username</div>
-        <input type="text" id="auth-user" autocomplete="username" placeholder="e.g. admin">
-      </div>
-      <div>
-        <div class="sec-title">Password (min 10 chars for setup)</div>
-        <input type="password" id="auth-pass" autocomplete="current-password" placeholder="Enter password">
-      </div>
-      <div id="auth-mfa-wrap" style="display:none;">
-        <div class="sec-title">Authenticator code</div>
-        <input type="text" id="auth-mfa" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code">
-      </div>
-      <div class="err-banner" id="auth-err"></div>
-      <button class="btn primary" id="btn-auth-submit" style="width:100%;padding:9px;">Sign In</button>
-      <button class="btn" id="btn-sso" style="display:none;width:100%;padding:9px;margin-top:8px;" onclick="location.href='/api/auth/sso/login'">Sign in with SSO</button>
-    </div>
-  </div>
-</div>
-
 <script>
 const $ = id => document.getElementById(id);
-const ssoError = new URLSearchParams(location.search).get('sso_error') || '';
 let sessionId = 'v2_' + Math.random().toString(36).slice(2, 10);
 let sending = false;
 let maxOutputTokens = 2048;
 let currentUser = null;
-let authNeedsSetup = false;
 
 function esc(s) {
   return String(s ?? '')
@@ -336,7 +306,6 @@ function esc(s) {
 async function apiFetch(url, opts = {}) {
   const r = await fetch(url, opts);
   if (r.status === 401) {
-    showAuthModal(false, 'Session expired or authentication required.');
     throw new Error('Authentication required.');
   }
   return r;
@@ -355,56 +324,6 @@ function appendSystemNotice(text, isErr = false) {
   note.appendChild(card);
   $('chat').appendChild(note);
   $('chat').scrollTop = $('chat').scrollHeight;
-}
-
-function showAuthModal(needsSetup, msg = '') {
-  authNeedsSetup = !!needsSetup;
-  $('auth-title').textContent = needsSetup
-    ? '🏢 Initialize Organization Admin Account'
-    : '🔐 Sign In — SQL & Analytics Console';
-  $('auth-subtitle').textContent = needsSetup
-    ? 'First-time setup: create the initial organization administrator (password >= 10 characters).'
-    : 'Enter your organization credentials to access your isolated workspace.';
-  $('btn-auth-submit').textContent = needsSetup ? 'Create Admin & Enter' : 'Sign In';
-  const shown = msg || (ssoError ? `SSO sign-in failed (${ssoError}).` : '');
-  $('auth-err').style.display = shown ? 'block' : 'none';
-  $('auth-err').textContent = shown;
-  if (!needsSetup) {
-    fetch('/api/auth/status').then(r => r.json()).then(d => {
-      $('btn-sso').style.display = d.sso_enabled ? '' : 'none';
-      if (d.sso_enabled) $('btn-sso').textContent = 'Sign in with ' + (d.sso_label || 'SSO');
-    }).catch(() => {});
-  } else {
-    $('btn-sso').style.display = 'none';
-  }
-  $('auth-modal').classList.add('show');
-}
-
-async function submitAuth() {
-  const username = $('auth-user').value.trim();
-  const password = $('auth-pass').value;
-  const totp_code = $('auth-mfa').value.trim();
-  $('auth-err').style.display = 'none';
-  const ep = authNeedsSetup ? '/api/auth/bootstrap' : '/api/auth/login';
-  const r = await fetch(ep, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password, totp_code }),
-  });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    if (r.headers.get('X-MFA-Required')) {
-      $('auth-mfa-wrap').style.display = '';
-      $('auth-mfa').focus();
-    }
-    $('auth-err').textContent = d.detail || 'Authentication failed.';
-    $('auth-err').style.display = 'block';
-    return;
-  }
-  $('auth-pass').value = '';
-  $('auth-mfa').value = '';
-  $('auth-modal').classList.remove('show');
-  await bootWorkspace();
 }
 
 function setSecMsg(text, isErr = false) {
@@ -468,20 +387,12 @@ async function mfaDisable() {
   setSecMsg('Multi-factor authentication disabled.');
 }
 
-async function logout() {
-  await fetch('/api/auth/logout', { method: 'POST' });
-  currentUser = null;
-  $('chat').innerHTML = '';
-  showAuthModal(false);
-}
-
 function applyRoleUI(user) {
   currentUser = user;
   const isAdmin = user && user.role === 'admin';
   const canWrite = user && (user.role === 'admin' || user.role === 'analyst');
-  $('hdr-user').textContent = `${user.username} (${user.role})`;
+  $('hdr-user').textContent = `${user.display_name || user.username} (${user.role})`;
   $('hdr-user').style.display = '';
-  $('btn-logout').style.display = '';
   $('btn-settings').style.display = isAdmin ? '' : 'none';
   $('btn-admin').style.display = isAdmin ? '' : 'none';
   $('dz').style.display = isAdmin ? '' : 'none';
@@ -526,9 +437,9 @@ function renderExamples(schema, hasRetail) {
 }
 
 async function init() {
-  const st = await (await fetch('/api/auth/status')).json();
-  if (!st.authenticated) {
-    showAuthModal(st.needs_setup);
+  const st = await fetch('/api/auth/status').then(r => r.json()).catch(() => ({}));
+  if (st.auth_required && !st.authenticated) {
+    appendSystemNotice('Sign-in is enabled on the server (AUTH_REQUIRED=1) but this build has no sign-in screen. Start the console with AUTH_REQUIRED=0 to use it without logging in.', true);
     return;
   }
   await bootWorkspace();
@@ -1307,9 +1218,6 @@ $('btn-test-keys').addEventListener('click', testAllKeys);
 $('btn-admin').addEventListener('click', openAdmin);
 $('btn-close-admin').addEventListener('click', () => $('admin-modal').classList.remove('show'));
 $('btn-create-user').addEventListener('click', createUser);
-$('btn-logout').addEventListener('click', logout);
-$('btn-auth-submit').addEventListener('click', submitAuth);
-$('auth-pass').addEventListener('keydown', ev => { if (ev.key === 'Enter') submitAuth(); });
 $('main-model').addEventListener('change', updateHdr);
 $('exec-mode').addEventListener('change', updateHdr);
 $('tab-db').addEventListener('click', () => switchSideTab('db'));
