@@ -1,0 +1,119 @@
+WHAT WE NEED TO DESCRIBE YOUR REAL DATABASE (NO RAW DATA)
+================================================================
+
+We do not need rows, counts of values, sample records, or customer data.
+We need the STRUCTURE and the MEANING. Fill this file and send it back, or send
+an Excel with one sheet per table. Do not send any real record.
+
+The model gets exactly what goes into schema.sql and semantics.json. Nothing else.
+
+
+A. ONE ANSWER PER QUESTION (write next to each line)
+----------------------------------------------------------------
+
+A1. Database engine and version on the dashboard side:
+    ANSWERED: Microsoft SQL Server. Confirm the version (2016 / 2019 / 2022).
+
+A2. SQL dialect the dashboard can run:
+    ANSWERED: T-SQL (Microsoft SQL Server). The generator now writes TOP (n),
+    DATEADD / DATEDIFF / EOMONTH, and no DATE_TRUNC or INTERVAL.
+
+A3. The nightly copy: exact file type and path pattern, the time it is taken,
+    and how many days of history it keeps.
+
+A4. The timezone of the stored dates and timestamps.
+
+A5. The fiscal calendar rule, if fiscal periods differ from calendar periods
+    (start month, how fiscal_year maps to calendar year).
+
+A6. Which schema name the tables live in on the dashboard side
+    (dbo, main, prod, ...). We remove our internal names from the SQL.
+
+A7. Currency and unit rules: is every amount in one currency? Are amounts
+    stored with tax or without tax?
+
+A8. Lists that the model must know as text values (code -> meaning):
+    region, channel, payment method, status, type, category, tier, ...
+    Text only. No counts, no samples.
+
+
+B. ONE BLOCK PER TABLE
+----------------------------------------------------------------
+
+Copy this block for every table. If a line does not apply, write "none".
+
+TABLE NAME:
+PURPOSE (one sentence, the questions this table answers):
+GRAIN (one row per ...):
+USE THIS TABLE WHEN (common question words that should pick it):
+DO NOT USE THIS TABLE WHEN:
+ROW SCALE (order of magnitude only: thousands, millions, hundreds of millions):
+PRIMARY KEY:
+FOREIGN KEYS (column -> table.column):
+JOIN RULES (exact ON condition, and any filter needed after the join):
+DATE COLUMNS (which one is the event date, which one is a load/audit date):
+KNOWN TRAPS (duplicates, soft deletes, negative lines, back-dated rows,
+             archived branches, multiple currencies, ...):
+
+COLUMNS:
+  name | type | meaning | unit | nullable | key? | hidden from users? | notes
+  ---------------------------------------------------------------------------
+  ...
+
+
+C. COLUMN RULES THAT CHANGE THE ANSWER
+----------------------------------------------------------------
+
+C1. Which columns hold a stored sign that is not obvious
+    (for example returns stored as negative quantity).
+
+C2. Which columns look similar but must not be confused
+    (store_tier vs region, sale_date vs snapshot_date, amount vs net_amount).
+
+C3. Which columns hold personal data and must never reach a model or a log
+    (name, phone, email, national id, address, card). We will hide them.
+
+C4. Which columns are unreliable, deprecated, or always empty.
+
+C5. Columns that need a formula to be useful
+    (for example margin = (net_amt - cogs) / net_amt).
+
+
+D. BUSINESS RULES (plain sentences, one per line)
+----------------------------------------------------------------
+
+Examples of the kind of rule we need:
+  - "Sales" means gross_sales, unless the user says "net".
+  - A branch is active when close_date is NULL.
+  - Returns are excluded from unit counts unless the user asks for returns.
+  - The last 3 days of the copy are incomplete.
+  - Budget targets are monthly and use the fiscal month number.
+
+D1.
+D2.
+D3.
+
+
+E. THE 20 QUESTIONS THE DASHBOARD MUST GET RIGHT
+----------------------------------------------------------------
+
+ANSWERED IN schema/VERIFY_20_QUESTIONS.sql. It holds the 20 questions, the
+SQL we expect for each, and the dashboard card to compare. Run the SQL in SSMS
+on the live server and reply only "correct" or "wrong: got X, expected Y".
+If your users type different questions, replace the list; the file is the set
+we score against.
+
+
+F. WHAT WE STILL NEED TO DECIDE TOGETHER
+----------------------------------------------------------------
+
+F1. Will the dashboard run the SQL (current design), or should the API run it
+    and return rows? Rows can be added in a later version without breaking the
+    current answer shape.
+
+F2. Feedback (thumbs up/down): stored on the API server, keyed by request_id.
+    Confirm this is acceptable, or say if the dashboard must own the votes.
+
+F3. Authentication: one API key per application, sent in the X-API-Key header
+    over TLS, plus an optional client IP allow-list. Client certificates (mTLS)
+    can be added at the reverse proxy if your security team asks for it.

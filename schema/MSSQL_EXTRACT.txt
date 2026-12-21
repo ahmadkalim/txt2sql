@@ -1,0 +1,132 @@
+HOW TO GET THE SCHEMA FROM Bi_Data.bak WITHOUT MOVING ANY DATA
+================================================================
+
+Short answer: a .bak file cannot be read without SQL Server. So you restore it
+to ONE isolated SQL Server instance that you control, you script the structure
+only, and only the script leaves that machine. The .bak and the restored
+database never leave.
+
+
+STEP 1. ISOLATE FIRST, RESTORE SECOND
+----------------------------------------------------------------
+1. Use one of these:
+   a) A Windows VM on your own laptop with no network adapter,
+   b) A spare Windows machine on the office network,
+   c) A local SQL Server instance (SQL Server Express or Developer Edition).
+   Developer Edition is free for non-production use. Express is free always.
+2. Turn the VM network adapter OFF before you copy the file.
+3. Keep the .bak and the restored database OUTSIDE OneDrive, Dropbox, or any
+   synced folder. This project folder is on OneDrive. Do not put the .bak here.
+4. Do not restore onto the production server. A restore overwrites the target
+   database name, and it consumes disk space.
+
+Two commands to restore (run in SSMS on the isolated instance):
+
+    RESTORE FILELISTONLY FROM DISK = 'D:\bak\Bi_Data.bak';
+
+Read the two logical names in the output (for example BI_Data and BI_Data_log).
+Then:
+
+    RESTORE DATABASE ScratchBI
+      FROM DISK = 'D:\bak\Bi_Data.bak'
+      WITH MOVE 'BI_Data'     TO 'D:\scratch\ScratchBI.mdf',
+           MOVE 'BI_Data_log' TO 'D:\scratch\ScratchBI_log.ldf',
+           RECOVERY, REPLACE, STATS = 10;
+
+Note: the restore always writes the data. You cannot restore "structure only"
+from a full backup. That is why the isolation step comes first.
+
+If the .bak has more than one backup set, add WITH FILE = n to pick the newest.
+
+
+STEP 2. SCRIPT THE STRUCTURE ONLY
+----------------------------------------------------------------
+Use SSMS (SQL Server Management Studio), which is free:
+
+  Right-click the database -> Tasks -> Generate Scripts -> Next
+  -> "Select specific database objects" -> tick Tables, Views, and nothing else
+  -> Next -> Advanced:
+       Types of data to script      = Schema only      <-- the important one
+       Script Statistics            = false
+       Script indexes               = true
+       Script foreign keys          = true
+       Script check constraints     = true
+       Script default constraints   = true
+       Script extended properties   = true
+       Script data                  = false
+  -> Save to file, UTF-8.
+
+"Schema only" never writes a row. The output file has CREATE TABLE, ALTER TABLE,
+index and key statements. Look at it once: you should see no INSERT statement.
+
+Alternative, all in T-SQL, no SSMS clicks: run schema_dump.sql (next to this
+file). It prints the same facts as plain text. It is metadata only.
+
+
+STEP 3. CHECK THE FILE BEFORE YOU SEND IT
+----------------------------------------------------------------
+Run these two checks on the generated .sql file:
+
+  findstr /I "INSERT VALUES" schema.sql          (in cmd)
+  grep -iE "insert |values" schema.sql           (in Git Bash)
+
+Both must find nothing. If they find a match, look at it: a default value like
+GETDATE() is fine, an INSERT is not.
+
+Also scan for personal data in extended properties (MS_Description) and in
+column names. Send the column names, but delete any default value or comment
+that holds a real person's data.
+
+Send me the file. It contains table names, column names, types, keys, indexes
+and two dates at most (the coverage that the app already needs).
+
+
+STEP 4. "MAYBE 1 WEEK OR 1 MONTH OF OLD DATA"
+----------------------------------------------------------------
+Do not send old data. You do not need to. Data is not what is missing.
+
+What is missing is the MEANING of the columns and the rules. You get that from
+this metadata, not from rows:
+
+  a) Row scale, per table:          schema_dump.sql section A (row estimates,
+                                    no rows are read).
+  b) The list of code values:       profile.sql, columns named like status,
+                                    type, code, category, region, channel,
+                                    method, tier, flag, level.
+  c) Which columns are empty:       profile.sql (null counts, distinct counts).
+  d) Whether signs, duplicates or
+     soft deletes exist:            you tell me in one line each; profile.sql
+                                    shows the null pattern that suggests them.
+
+profile.sql returns small numbers and short code lists. It never returns a
+customer name, a phone number, an address or a receipt. Review its output once,
+then send it. If a column looks personal, delete that line.
+
+If a rule can only be checked with real rows, then run the check yourself and
+send the ANSWER, not the data. Example: "returns are stored negative: yes".
+
+
+STEP 5. WHAT HAPPENS AFTER YOU SEND THE TWO FILES
+----------------------------------------------------------------
+1. I replace schema/schema.sql with your DDL (T-SQL, dbo schema) and fill
+   schema/semantics.json from your answers.
+2. I run: py -3 schema_pack.py --stamp, then the tests.
+3. The API then writes T-SQL, not DuckDB SQL: TOP n instead of LIMIT n,
+   DATEADD/DATEDIFF/EOMONTH instead of DATE_TRUNC/INTERVAL.
+4. Accuracy check with no data leaving the building:
+   - I give you 20 questions and the SQL that the API produced for each.
+   - You run that SQL in SSMS on the read-only copy.
+   - You send back only "correct" or "wrong: the figure is X, expected Y".
+   That needs about 15 minutes of your time and moves zero rows.
+
+
+WHAT NOT TO DO
+----------------------------------------------------------------
+- Do not attach the .bak to an email or a chat.
+- Do not restore it on the production instance.
+- Do not send a .csv of rows "just in case".
+- Do not send the .mdf or .ldf files. They hold the rows.
+- Do not disable the firewall to make a step easier.
+
+Third-party tools (ApexSQL, Red Gate, dbForge) can open a .bak without a
+restore. They still read the data pages, so they are not safer than Step 1.

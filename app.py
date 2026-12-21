@@ -22,10 +22,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlglot import exp
 
+import api_store
 import auth
+import branches
+import exec_feedback
 import memory_logger
 import observability
 import rls
+import schema_pack
 import sso
 import state_store
 from db_engine import MultiDBEngine, SUPPORTED_EXTS, WorkspacePool, strip_ansi, temporal_ground_truth
@@ -62,7 +66,7 @@ from staging_reconciler import (
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-UPLOADS_DIR = BASE_DIR / "uploads"
+UPLOADS_DIR = Path("/tmp/uploads") if os.environ.get("VERCEL") else (BASE_DIR / "uploads")
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -79,13 +83,41 @@ _RESTRICTED_TABLES = {
     for t in os.environ.get("RESTRICTED_TABLES", "").split(",")
     if t.strip()
 }
+
+
+def _restricted_tables() -> set[str]:
+    """Read the restricted-table list from the environment (re-read so it can change without a restart)."""
+    return {
+        t.strip().lower()
+        for t in os.environ.get("RESTRICTED_TABLES", "").split(",")
+        if t.strip()
+    }
 _CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _CSRF_EXEMPT = {"/api/auth/login", "/api/auth/bootstrap", "/api/auth/sso/callback"}
 
 
+def api_mode() -> bool:
+    """Hosted API mode: API key only, fixed schema pack, no uploads, no API docs page."""
+    return os.environ.get("API_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def auth_required() -> bool:
-    """Sign-in is off by default; set AUTH_REQUIRED=1 to enforce logins again."""
+    """Sign-in is off by default; set AUTH_REQUIRED=1 to enforce logins again.
+
+    API_MODE always turns sign-in on: an exposed API server must never fall back to the
+    built-in local administrator.
+    """
+    if api_mode():
+        return True
     return os.environ.get("AUTH_REQUIRED", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Routes that must not exist on a hosted, schema-fixed server.
+_API_MODE_CLOSED_PATHS = (
+    "/api/databases",
+    "/api/staging/upload",
+    "/api/staging/sql",
+)
 
 _ALLOWED_ORIGINS = [
     o.strip()
@@ -93,11 +125,19 @@ _ALLOWED_ORIGINS = [
     if o.strip()
 ]
 
-app = FastAPI(title="SQL & Analytics Console v2 — Enterprise")
+app = FastAPI(
+    title="SQL & Analytics Console v2 — Enterprise",
+    docs_url=None if api_mode() else "/docs",
+    redoc_url=None if api_mode() else "/redoc",
+    openapi_url=None if api_mode() else "/openapi.json",
+)
+# The hosted API is called with an API key header and no cookies, so the browser
+# client page (a local file, or any origin) may call it. The console keeps the
+# strict origin list.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_ALLOWED_ORIGINS,
-    allow_credentials=True,
+    allow_origins=["*"] if api_mode() else _ALLOWED_ORIGINS,
+    allow_credentials=not api_mode(),
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
@@ -123,7 +163,7 @@ def _apply_access_policy(eng: MultiDBEngine, user: dict[str, Any] | None) -> Mul
     is_admin = user.get("role") == "admin"
     eng.set_access_policy(
         row_policies=rls.normalize_policies(user.get("scope") or {}),
-        denied_tables=set() if is_admin else _RESTRICTED_TABLES,
+        denied_tables=set() if is_admin else _restricted_tables(),
         allow_restricted=is_admin,
     )
     return eng
@@ -136,9 +176,67 @@ def _resolve_engine(user: dict[str, Any] | None = None) -> MultiDBEngine:
     return _apply_access_policy(workspaces.get_workspace(str(user["id"])), user)
 
 
+def _pack_when_no_database(eng: MultiDBEngine) -> schema_pack.SchemaPack | None:
+    """Return the schema pack when the workspace has no database attached.
+
+    The console then writes SQL from schema/ only and executes nothing locally. The
+    generated T-SQL is handed to the user to run in SQL Server. Set
+    CONSOLE_SCHEMA_ONLY=0 to use the older DuckDB workspace path instead.
+    """
+    if os.environ.get("CONSOLE_SCHEMA_ONLY", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    if getattr(eng, "schema", None):
+        return None
+    try:
+        return schema_pack.load_pack(strict=api_mode())
+    except Exception:
+        return None
+
+
+def _pack_schema_view(pack: schema_pack.SchemaPack) -> dict[str, Any]:
+    """Build the schema-panel shape (table -> columns) from the pack, no database needed."""
+    types: dict[str, dict[str, str]] = {}
+    for block in re.split(r"CREATE\s+TABLE", pack.ddl, flags=re.I)[1:]:
+        head = re.search(r"\[?(\w+)\]?\s*\(", block)
+        if not head:
+            continue
+        colmap: dict[str, str] = {}
+        for line in block[: block.find(");")].splitlines():
+            col = re.match(
+                r"\s*\[?(\w+)\]?\s+([a-zA-Z]+(?:\([^)]*\))?)\s+"
+                r"(?:IDENTITY\([^)]*\)\s+)?(?:NOT NULL|NULL)",
+                line,
+            )
+            if col:
+                colmap[col.group(1)] = col.group(2)
+        types[head.group(1)] = colmap
+    view: dict[str, Any] = {}
+    documented = pack.semantics.get("tables") or {}
+    for tbl, cols in pack.tables.items():
+        meta = documented.get(tbl) if isinstance(documented.get(tbl), dict) else {}
+        notes = meta.get("columns") or {}
+        view[tbl] = {
+            "columns": [
+                {"name": c, "type": types.get(tbl, {}).get(c, ""), "description": notes.get(c, "")}
+                for c in cols
+            ],
+            "row_count": None,
+            "description": meta.get("description", ""),
+            "source": f"schema pack {pack.version}",
+        }
+    return view
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     load_settings()
+    if api_mode():
+        # The structure is part of the code base. Refuse to serve a mismatched pack.
+        pack = schema_pack.load_pack(strict=True, force=True)
+        logger.info(
+            "schema pack loaded",
+            extra={"event": "schema_pack", "version": pack.version, "tables": len(pack.tables)},
+        )
     auth.ensure_env_admin()
     if not auth_required():
         operator = auth.ensure_local_operator()
@@ -149,17 +247,15 @@ async def lifespan(_: FastAPI):
     purged = observability.purge_expired_logs()
     if purged:
         logger.info("purged expired log files", extra={"event": "log_retention", "rows": purged})
+    # Only an explicit DEFAULT_DB_PATH attaches a database. The console runs from the
+    # schema pack (schema/) when nothing is attached; no sample database is loaded.
     default_db_env = os.environ.get("DEFAULT_DB_PATH", "").strip()
-    cands = [Path(default_db_env)] if default_db_env else []
-    cands.extend([BASE_DIR.parent / "data" / "retail_s1.duckdb", BASE_DIR / "data" / "retail_s1.duckdb"])
-    for cand in cands:
-        if cand.exists():
-            try:
-                workspaces.attach_shared_file(cand)
-                db_engine.attach_file(cand)
-            except Exception:
-                logger.exception("failed to attach default database", extra={"path": str(cand)})
-            break
+    if default_db_env and Path(default_db_env).exists():
+        try:
+            workspaces.attach_shared_file(Path(default_db_env))
+            db_engine.attach_file(Path(default_db_env))
+        except Exception:
+            logger.exception("failed to attach default database", extra={"path": default_db_env})
     yield
 
 
@@ -182,6 +278,11 @@ async def security_headers_middleware(request: Request, call_next):
     token = observability.request_id_ctx.set(request_id)
     started = time.perf_counter()
     try:
+        if api_mode() and request.url.path.startswith(_API_MODE_CLOSED_PATHS):
+            return JSONResponse(
+                {"detail": "This route is disabled on the hosted API server (fixed schema mode)."},
+                status_code=403,
+            )
         cookie_auth = not (
             request.headers.get("authorization") or request.headers.get("x-api-key")
         )
@@ -208,7 +309,7 @@ async def security_headers_middleware(request: Request, call_next):
         response.headers["X-Request-ID"] = request_id
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+            "img-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'"
         )
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
@@ -226,9 +327,38 @@ async def security_headers_middleware(request: Request, call_next):
         observability.request_id_ctx.reset(token)
 
 
+def _trusted_proxies() -> set[str]:
+    raw = os.environ.get("API_TRUSTED_PROXIES", "")
+    return {_normalize_ip(i) for i in raw.split(",") if i.strip()}
+
+
+def _normalize_ip(ip: str) -> str:
+    """Compare an IPv4 address and its IPv6-mapped twin as one address."""
+    value = (ip or "").strip().lower()
+    if value.startswith("::ffff:") and "." in value:
+        value = value[7:]
+    return value
+
+
 def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    return fwd or (request.client.host if request.client else "unknown")
+    """Return the real client address.
+
+    ``X-Forwarded-For`` is set by the caller, so it is read only when the direct peer
+    is a proxy named in ``API_TRUSTED_PROXIES``. Otherwise any client could claim a
+    white-listed address and pass ``API_ALLOWED_IPS``.
+    """
+    peer = request.client.host if request.client else "unknown"
+    trusted = _trusted_proxies()
+    if trusted and _normalize_ip(peer) in trusted:
+        hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+        for hop in reversed(hops):
+            if _normalize_ip(hop) not in trusted:
+                return _normalize_ip(hop)
+    return _normalize_ip(peer)
+
+
+def _ip_allowed(ip: str, allowed: list[str]) -> bool:
+    return _normalize_ip(ip) in {_normalize_ip(a) for a in allowed}
 
 
 def _extract_auth_token(request: Request) -> tuple[str | None, str | None]:
@@ -390,6 +520,7 @@ def _build_system_prompt(
     *,
     engine: MultiDBEngine | None = None,
     user_id: str | None = None,
+    pack: schema_pack.SchemaPack | None = None,
 ) -> str:
     eng = engine or db_engine
     cal = temporal_ground_truth(tz_name)
@@ -409,10 +540,18 @@ def _build_system_prompt(
     staging_meta = eng.staging_schema_metadata()
     ownership = eng.describe_schema_context()
     coverage = _data_coverage(eng)
+    if pack is not None:
+        # Hosted API: structure comes from schema/ in this code base, never from an upload.
+        ddl = pack.ddl
+        tables_meta = f"Available Tables ({len(pack.tables)}): {', '.join(pack.table_names())}"
+        staging_meta = ""
+        ownership = pack.prompt_block()
+        coverage = pack.coverage_text()
     coverage_rule = (
         f"DATA COVERAGE: the main fact table holds dates from {coverage}. Use this only to pick a valid "
         "date filter (for example 'last week', 'this quarter', 'in October'). Never quote it as a metric "
-        "and never assume data outside it.\n"
+        "and never assume data outside it. If the user asks for a period after the end date, use the "
+        "closest period of the same length that ends on the end date, and say that in chat_response.\n"
         if coverage
         else ""
     )
@@ -423,6 +562,15 @@ def _build_system_prompt(
         execution_mode,
         "1. Use mode='CHAT_ONLY' (sql='') ONLY for greetings/chitchat (NEVER run COUNT(*) or CURRENT_TIMESTAMP for greetings), capability questions, or Power BI/DAX/DBMS concepts without DB data.",
     )
+    dialect_rule = ""
+    if pack is not None:
+        # The console prompt below was written for DuckDB. The hosted API writes the
+        # dialect of the pack (T-SQL for SQL Server), so this block wins.
+        dialect_rule = (
+            pack.dialect_text()
+            + "\nThis overrides the DuckDB wording in the rules below: write no LIMIT, no"
+            " DATE_TRUNC, no INTERVAL, no TRUE/FALSE, no double-quoted identifiers.\n"
+        )
     tbl_count_rule = (
         "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_catalog = 'prod' AND table_schema = 'main' AND table_type = 'BASE TABLE'"
         if eng._has_prod
@@ -450,16 +598,55 @@ def _build_system_prompt(
         "13. RETURNS & SIGNS: return lines often carry a NEGATIVE quantity. For 'most/least returns' use `ABS(SUM(quantity))` or `COUNT(*)`; for net units, exclude return rows.\n\n"
     )
 
+    if pack is not None:
+        # The console prompt below was written for DuckDB and for the demo retail tables.
+        # A hosted pack replaces both: only the pack tables exist, in the pack dialect.
+        domain_rules = (
+            "7. Write one read-only SELECT in the target dialect above, against the pack tables only. Never write LIMIT, DATE_TRUNC, INTERVAL, TRUE/FALSE or double-quoted identifiers.\n"
+            "8. Always add IsDeleted = 0 on BI_DSR_Analytics. Never read deleted rows.\n"
+            "9. The pack business rules win over general wording. If a column is ambiguous, state your assumption in chat_response.\n"
+            "10. When the user asks for N rows, use TOP (N). Never claim more rows than the query can return.\n"
+            "11. Aggregate before you divide, cast to decimal before a division, and use NULLIF(denominator, 0).\n"
+            "12. Never invent a table, a column or a code value. If the pack does not hold the meaning (for example DocType), do not filter on a guess.\n"
+            "13. Relative periods: anchor on the latest BusinessDate of the data, never on GETDATE(), because the backup can be older than today. Use the exact form (SELECT MAX(BusinessDate) FROM BI_DSR_Analytics WHERE IsDeleted = 0) and bound both sides: BusinessDate > DATEADD(day, -30, anchor) AND BusinessDate <= anchor.\n"
+            "14. BranchCode holds a numeric code such as '103', never a name. Filter a branch on its code: [BranchCode] = '103'. When you filter BranchName, put % between the words: LIKE '%KULUD%VENDOM%UG%'.\n\n"
+        )
+    schema_intro = (
+        "working over Microsoft SQL Server (T-SQL), tables in schema dbo."
+        if pack is not None
+        else "working over an isolated DuckDB staging workspace (`staging.*`) with production attached read-only (`prod.*` / views in `main`)."
+    )
+    sql_label = "T-SQL" if pack is not None else "DuckDB"
+    count_clause = "" if pack is not None else f" For table count questions, use: `{tbl_count_rule}`."
+    gen_rule = (
+        "2. GENERATE SQL FOR EVERY DATA QUESTION: For ANY question about metrics, tables, columns, "
+        "or follow-ups ('are you sure?', 'check again', 'verify'), write ONE T-SQL SELECT against the "
+        "schema pack below. No database is connected here: the SQL text is returned to the user, who "
+        "runs it on the real SQL Server. NEVER repeat earlier chat text as fact.\n"
+        if pack is not None
+        else "2. GENERATE SQL FOR EVERY DATA QUESTION: For ANY question about table counts, schemas, "
+        "row counts, metrics, OR follow-up challenges ('are you sure?', 'check again', 'verify'), "
+        f"generate SQL that runs against the live database.{count_clause} NEVER repeat earlier chat text as fact.\n"
+    )
+    meta_rule = (
+        "4. Do NOT query information_schema, sys tables, catalog views or any metadata table. "
+        "Only the tables and columns of the schema pack exist.\n"
+        if pack is not None
+        else "4. Metadata queries against `information_schema.tables`, `information_schema.columns`, "
+        "or `duckdb_tables()` are ALLOWED.\n"
+    )
+
     return (
         SCHEMA_ONLY_BLINDFOLD
-        + "You are a **Power BI, DBMS, and SQL Analytics Assistant** working over an isolated DuckDB staging workspace (`staging.*`) with production attached read-only (`prod.*` / views in `main`).\n"
+        + f"You are a **Power BI, DBMS, and SQL Analytics Assistant** {schema_intro}\n"
         "Respond ONLY with a valid JSON object:\n"
-        '{"mode": "CHAT_ONLY" | "HYBRID" | "SQL_ONLY", "chat_response": "clear plain-English answer/explanation/caveats", "sql": "single read-only DuckDB SELECT query or empty string"}\n\n'
+        '{"mode": "CHAT_ONLY" | "HYBRID" | "SQL_ONLY", "chat_response": "clear plain-English answer/explanation/caveats", "sql": "single read-only ' + sql_label + ' SELECT query or empty string"}\n\n'
         "Rules:\n"
         f"{mode_rule}\n"
-        f"2. GENERATE SQL FOR EVERY DATA QUESTION: For ANY question about table counts, schemas, row counts, metrics, OR follow-up challenges ('are you sure?', 'check again', 'verify'), generate SQL that runs against live DuckDB. For table count questions, use: `{tbl_count_rule}`. NEVER repeat earlier chat text as fact.\n"
+        f"{dialect_rule}"
+        f"{gen_rule}"
         "3. Never write placeholder variables like `$X`, `$Y`, or `$Z` in `chat_response`; describe what the query computes and let the results table show exact numbers.\n"
-        "4. Metadata queries against `information_schema.tables`, `information_schema.columns`, or `duckdb_tables()` are ALLOWED.\n"
+        f"{meta_rule}"
         "5. NUMERIC FORMATTING: NEVER use `FORMAT('FM999...', ...)` in SQL. Return raw numbers with `ROUND(val, 2)`.\n"
         "6. Never invent columns or tables: only use tables/columns listed in Available Tables / Staging Tables / Loaded Schema.\n"
         f"{domain_rules}"
@@ -570,6 +757,161 @@ def _date_span(engine: Any, sql: str) -> str:
         if ok and rows and rows[0] and rows[0][0]:
             return f"{rows[0][0]} to {rows[0][1]}"
     return ""
+
+
+async def _run_pack_only_turn(
+    *,
+    req: ChatRequest,
+    user: dict[str, Any] | None,
+    uid: str | None,
+    client_ip: str,
+    pack: schema_pack.SchemaPack,
+    primary: str,
+    max_tokens: int,
+    exec_mode: str,
+    question: str,
+    turn_index: int,
+    steps: list[str],
+    step: Any,
+) -> AsyncIterator[str]:
+    """Answer a console turn from the schema pack alone, with no database attached.
+
+    The model gets only the pack structure and writes one T-SQL SELECT. The local checker
+    rejects any table or column that is not in the pack, then the SQL text is returned.
+    """
+    eng = _resolve_engine(user)
+    sys_prompt = _build_system_prompt(
+        req.timezone, req.session_id,
+        execution_mode="sql_only" if exec_mode == "sql_only" else "auto",
+        engine=eng, user_id=uid, pack=pack,
+    )
+    period = schema_pack.resolve_period(question, pack)
+    if period:
+        sys_prompt += (
+            "\nRESOLVED PERIOD FOR THIS QUESTION: "
+            f"{period}. Use exactly these dates in the date filter, and state them in chat_response.\n"
+        )
+    hint = branches.branch_hint(question)
+    if hint:
+        sys_prompt += "\n" + hint
+
+    def record(mode: str, chat: str, sql: str, provider: str, model: str, error: str = "") -> None:
+        sessions.record_turn(
+            session_id=req.session_id, turn_index=turn_index, user_prompt=question,
+            assistant_answer=chat, mode=mode, executed_provider=provider, executed_model=model,
+            sql=sql, error=error, thinking_steps=steps, user_id=uid,
+        )
+
+    sql, chat, model, provider = "", "", "", ""
+    ok, err = False, ""
+    ask = question
+    for attempt in (1, 2):
+        yield step(
+            f"Writing T-SQL from schema pack {pack.version} "
+            f"(attempt {attempt}, no database connected)…"
+        )
+        try:
+            res = await generate_with_failover(
+                primary, sys_prompt, ask, temperature=0.0, max_tokens=max_tokens,
+                task_hint={"complexity": "sql", "execution_mode": exec_mode},
+            )
+        except Exception as exc:
+            msg = (
+                "I could not reach a model just now, so there is no SQL to show yet. "
+                f"Detail: {strip_ansi(str(exc))[:300]} Retry in a moment."
+            )
+            yield step(strip_ansi(str(exc))[:300])
+            record("CHAT_ONLY", msg, "", "fallback", "provider_unavailable", str(exc))
+            yield sse("result", {
+                "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": msg,
+                "sql": "", "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
+                "executed_provider": "fallback", "executed_model": "provider_unavailable",
+                "executed_spec": "fallback:provider_unavailable", "used_fallback": True,
+                "fallback_reason": str(exc), "blocked": True, "thinking_steps": steps,
+            })
+            return
+
+        if res.get("used_fallback"):
+            yield step(f"Failover triggered -> {res['executed_spec']} ({res.get('fallback_reason')})")
+        else:
+            yield step(f"Model {res['executed_spec']} responded in {res['latency_ms']} ms")
+        parsed = _parse_json_response(str(res.get("text") or ""))
+        model = str(res.get("executed_model") or "")
+        provider = str(res.get("executed_provider") or "")
+        sql = str(parsed.get("sql") or "").strip()
+        chat = str(parsed.get("chat_response") or "").strip()
+        sql, internal_names = schema_pack.normalize_sql(sql, pack)
+        if internal_names:
+            yield step("Normalized the SQL: " + "; ".join(internal_names))
+        if not sql:
+            break
+        ok, err, warnings = schema_pack.check_select(sql, pack, strict_columns=True)
+        if ok and warnings:
+            ok, err = False, "; ".join(warnings)
+        if ok:
+            yield step("Checked: every table and column is in the schema pack")
+            break
+        yield step(f"Schema check rejected the SQL: {err}")
+        ask = (
+            "The SQL you produced was rejected by the local schema checker.\n"
+            f"Checker error: {err}\nRejected SQL:\n{sql}\n\n"
+            "Return the corrected JSON object only. Use only tables and columns of the schema pack, "
+            "with their exact names and exact spelling. Write T-SQL for SQL Server."
+        )
+
+    if not sql:
+        msg = chat or "I need a clearer question. Tell me the metric, the period and how to group it."
+        record("CHAT_ONLY", msg, "", provider, model)
+        yield sse("result", {
+            "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": msg,
+            "sql": "", "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
+            "executed_provider": provider, "executed_model": model,
+            "executed_spec": f"{provider}:{model}", "used_fallback": False,
+            "fallback_reason": None, "thinking_steps": steps,
+        })
+        return
+
+    if not ok:
+        msg = (
+            "I could not get a query that uses only the columns in the schema pack "
+            f"({err}). Name the table and the column you mean, and I will try again."
+        )
+        record("CHAT_ONLY", msg, sql, provider, model, err)
+        yield sse("result", {
+            "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": msg,
+            "sql": sql, "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
+            "executed_provider": provider, "executed_model": model,
+            "executed_spec": f"{provider}:{model}", "used_fallback": False,
+            "fallback_reason": None, "thinking_steps": steps,
+        })
+        return
+
+    mode = "SQL_ONLY" if exec_mode == "sql_only" else "HYBRID"
+    note = (
+        "No database is connected, so this SQL is not run here. "
+        "Run it in SQL Server Management Studio on the BI_Data database to see the rows."
+    )
+    chat = f"{chat} {note}".strip() if chat else note
+    auth.record_audit(
+        "query_generated",
+        actor=user,
+        ip_address=client_ip,
+        detail=(
+            f"mode={mode} schema={pack.version} "
+            f"tables={','.join(_sql_tables(sql))[:200]} "
+            f"sql_sha256={hashlib.sha256(sql.encode('utf-8', 'replace')).hexdigest()[:16]}"
+        ),
+    )
+    yield step(f"T-SQL ready ({pack.dialect}, schema pack {pack.version}) — nothing executed locally")
+    record(mode, chat, sql, provider, model)
+    yield sse("result", {
+        "turn_index": turn_index, "mode": mode, "chat_response": chat,
+        "sql": sql, "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
+        "executed_provider": provider, "executed_model": model,
+        "executed_spec": f"{provider}:{model}", "used_fallback": False,
+        "fallback_reason": None, "thinking_steps": steps,
+        "sql_dialect": pack.dialect, "schema_version": pack.version,
+    })
 
 
 async def _run_chat_stream(
@@ -686,6 +1028,17 @@ async def _run_chat_stream(
                 "fallback_reason": str(exc), "thinking_steps": steps,
             })
             return
+
+    # No database attached: write the T-SQL from the schema pack only, and execute nothing.
+    pack_only = _pack_when_no_database(eng)
+    if pack_only is not None and exec_mode != "chat_only":
+        async for chunk in _run_pack_only_turn(
+            req=req, user=user, uid=uid, client_ip=client_ip, pack=pack_only,
+            primary=primary, max_tokens=max_tokens, exec_mode=exec_mode,
+            question=clean_question, turn_index=turn_index, steps=steps, step=step,
+        ):
+            yield chunk
+        return
 
     prior_turns_now = sessions.get_history(req.session_id, user_id=uid)
     prev_turn = prior_turns_now[-1] if prior_turns_now else None
@@ -1305,6 +1658,690 @@ async def api_query(req: ChatRequest, request: Request, user: dict[str, Any] = D
 
 
 # ---------------------------------------------------------------------------
+# Public API v1 — SQL generation for external clients (SQL only, no rows)
+# ---------------------------------------------------------------------------
+_V1_WRITE_PATTERN = re.compile(
+    r"\b(DROP\s+TABLE|DELETE\s+(FROM|THE)|TRUNCATE|ALTER\s+TABLE|UPDATE\s+\w+\s+SET|INSERT\s+INTO)\b",
+    re.I,
+)
+_V1_GREETING = re.compile(
+    r"(hi|hello|hey|good\s+(morning|afternoon|evening)|thanks?|thank\s+you|bye|how\s+are\s+you)[\s!?.]*",
+    re.I,
+)
+
+
+def _api_allowed_ips() -> list[str]:
+    return [i.strip() for i in os.environ.get("API_ALLOWED_IPS", "").split(",") if i.strip()]
+
+
+# ---------------------------------------------------------------------------
+# Model work queue: one fair first-in-first-out gate for all clients.
+# Each ask or repair holds one slot while the language model works. Extra
+# requests wait in line. When the line is full the caller gets HTTP 503.
+# ---------------------------------------------------------------------------
+_QUEUE_STATE: dict[str, Any] = {
+    "loop": None, "sem": None, "waiting": 0, "running": 0, "limit": 0,
+}
+
+
+def _queue_stats() -> dict[str, int]:
+    return {
+        "running": int(_QUEUE_STATE["running"]),
+        "waiting": int(_QUEUE_STATE["waiting"]),
+        "limit": int(_QUEUE_STATE["limit"]),
+    }
+
+
+class _QueueSlot:
+    """Async context manager that holds one model-work slot."""
+
+    async def __aenter__(self) -> "_QueueSlot":
+        try:
+            conc = max(1, int(os.environ.get("API_MAX_CONCURRENT", "2")))
+        except ValueError:
+            conc = 2
+        try:
+            max_wait = max(0, int(os.environ.get("API_QUEUE_MAX", "10")))
+        except ValueError:
+            max_wait = 10
+        try:
+            timeout = max(1.0, float(os.environ.get("API_QUEUE_TIMEOUT", "120")))
+        except ValueError:
+            timeout = 120.0
+        loop = asyncio.get_running_loop()
+        if _QUEUE_STATE["sem"] is None or _QUEUE_STATE["loop"] is not loop:
+            _QUEUE_STATE.update(
+                loop=loop, sem=asyncio.Semaphore(conc), waiting=0, running=0, limit=conc
+            )
+        _QUEUE_STATE["limit"] = conc
+        sem = _QUEUE_STATE["sem"]
+        busy = HTTPException(
+            status_code=503,
+            detail="The server is busy with other questions. Wait a few seconds and try again.",
+            headers={"Retry-After": "5"},
+        )
+        if sem.locked() or _QUEUE_STATE["waiting"] > 0:
+            if _QUEUE_STATE["waiting"] >= max_wait:
+                raise busy
+            _QUEUE_STATE["waiting"] += 1
+            try:
+                await asyncio.wait_for(sem.acquire(), timeout=timeout)
+            except asyncio.TimeoutError:
+                raise busy from None
+            finally:
+                _QUEUE_STATE["waiting"] -= 1
+        else:
+            await sem.acquire()
+        _QUEUE_STATE["running"] += 1
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> bool:
+        _QUEUE_STATE["running"] = max(0, int(_QUEUE_STATE["running"]) - 1)
+        sem = _QUEUE_STATE["sem"]
+        if sem is not None:
+            sem.release()
+        return False
+
+
+async def require_api_client(request: Request) -> dict[str, Any]:
+    """Machine authentication.
+
+    In API_MODE a hashed API key is the only way in: cookie sessions and the local
+    administrator fallback are refused. An optional IP allow-list adds a second gate.
+    """
+    if api_mode():
+        _tok, api_key = _extract_auth_token(request)
+        if not api_key:
+            raise HTTPException(
+                status_code=401, detail="API key required. Send it in the X-API-Key header."
+            )
+        user = auth.verify_api_key(api_key)
+        if not user:
+            raise HTTPException(status_code=401, detail="Invalid or inactive API key.")
+        allowed = _api_allowed_ips()
+        if allowed and not _ip_allowed(_client_ip(request), allowed):
+            auth.record_audit(
+                "api_ip_blocked", actor=user, ip_address=_client_ip(request),
+                detail=request.url.path, ok=False,
+            )
+            raise HTTPException(status_code=403, detail="This client address is not allowed.")
+        return user
+    return await get_current_user(request)
+
+
+def _explain_ok(eng: MultiDBEngine, sql: str, dialect: str = "duckdb") -> str | None:
+    """Plan the statement on the local read-only copy to catch bad tables or columns.
+
+    EXPLAIN reads no rows and returns none. It is a check, not an execution.
+    The local copy is DuckDB, so a SQL Server statement cannot be planned here;
+    for those the schema pack checks (sqlglot + table allow-list) are the gate.
+    """
+    if os.environ.get("API_EXPLAIN_VALIDATE", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    if (dialect or "duckdb").lower() != "duckdb":
+        return None
+    if not getattr(eng, "schema", None):
+        return None
+    try:
+        with eng.lock:
+            eng.con.execute(f"EXPLAIN {sql}").fetchall()
+    except Exception as exc:  # DuckDB binder error: unknown table/column, bad syntax
+        return str(exc)[:300]
+    return None
+
+
+class AskRequest(BaseModel):
+    """One question from an external client."""
+
+    prompt: str = Field(..., min_length=1, max_length=MAX_QUESTION_CHARS)
+    conversation_id: str | None = Field(default=None, max_length=64)
+    request_id: str | None = Field(default=None, max_length=64)
+    model: str | None = None
+    mode: str = "auto"
+    timezone: str = "Asia/Qatar"
+    max_tokens: int | None = Field(default=None, ge=64, le=16384)
+
+
+class FeedbackRequest(BaseModel):
+    request_id: str = Field(..., min_length=4, max_length=64)
+    rating: str = Field(..., pattern="^(up|down)$")
+    comment: str = Field(default="", max_length=2000)
+
+
+async def _generate_sql_payload(
+    req: AskRequest, user: dict[str, Any], client_ip: str
+) -> dict[str, Any]:
+    """Answer one prompt with SQL text, a chat reply, or a clear typed refusal."""
+    started = time.perf_counter()
+    stage = "setup"
+    rid = (req.request_id or "").strip() or f"req_{os.urandom(8).hex()}"
+    client = str(user.get("username") or user.get("id") or "anonymous")
+    notes: list[str] = []
+    warnings: list[str] = []
+    pack: schema_pack.SchemaPack | None = None
+
+    def final(
+        answer_type: str,
+        *,
+        mode: str = "",
+        sql: str = "",
+        chat: str = "",
+        error_code: str | None = None,
+        sql_valid: bool = False,
+        model: str = "",
+        provider: str = "",
+    ) -> dict[str, Any]:
+        latency = int((time.perf_counter() - started) * 1000)
+        out = {
+            "api_version": "v1",
+            "request_id": rid,
+            "answer_type": answer_type,
+            "mode": mode,
+            "sql": sql or None,
+            "sql_dialect": pack.dialect if pack else "",
+            "sql_valid": sql_valid,
+            "chat_assistant": chat,
+            "warnings": warnings,
+            "notes": notes,
+            "schema_version": pack.version if pack else "",
+            "provider": provider,
+            "model": model,
+            "latency_ms": latency,
+            "error_code": error_code,
+            "next_step": (
+                "Run the SQL, then POST the outcome to /api/v1/execution with this request_id: "
+                '{"request_id": "...", "status": "ok|empty|error|timeout", "row_count": 0, '
+                '"error_number": 0, "error_message": "..."}'
+                if answer_type == "sql"
+                else None
+            ),
+        }
+        api_store.record_request(
+            request_id=rid, client=client, prompt=req.prompt, answer_type=answer_type,
+            mode=mode, sql=sql, schema_version=out["schema_version"], model=model,
+            latency_ms=latency, error_code=error_code or "", warnings=warnings, ip=client_ip,
+            chat=chat,
+        )
+        auth.record_audit(
+            "api_v1_ask", actor=user, ip_address=client_ip,
+            detail=f"answer_type={answer_type} mode={mode} schema={out['schema_version']} ok={answer_type in ('sql', 'chat')}",
+            ok=answer_type in ("sql", "chat"),
+        )
+        return out
+
+    try:
+        pack = schema_pack.load_pack(strict=api_mode())
+        eng = _resolve_engine(user)
+        uid = str(user["id"])
+        settings = load_settings()
+        # The server owns the model choice. The caller's model field is accepted for
+        # compatibility but ignored: a server-side model upgrade then reaches every
+        # client without a client change, and a key holder cannot select a model.
+        primary = str(settings.get("primary_model", "auto"))
+        if req.model and req.model != primary:
+            notes.append("The server chooses the model; the model field in the request was ignored.")
+        max_tokens = int(req.max_tokens or settings.get("max_output_tokens", 2048))
+        wanted = (req.mode or "auto").lower()
+        if wanted not in ("auto", "sql_only"):
+            wanted = "auto"
+        session_key = (req.conversation_id or rid)[:64]
+
+        raw = _sanitize_user_prompt(req.prompt)
+        clean, pasted_headers, pasted_rows = split_instructions_and_data(raw)
+        if pasted_headers and pasted_rows:
+            clean = scrub_prompt_data(clean)
+            notes.append(
+                "Pasted data rows were removed before the model call. This API returns SQL only "
+                "and stores no data values."
+            )
+        question = scrub_prompt_data(clean).strip()
+        if not question:
+            return final(
+                "chat", mode="CHAT_ONLY",
+                chat="Send a question about the database, for example: top 10 branches by net sales last month.",
+                error_code="empty_prompt",
+            )
+
+        if _V1_WRITE_PATTERN.search(question) and not re.search(
+            r"\b(total|sum|count|show|list|top)\b", question, re.I
+        ):
+            return final(
+                "blocked", mode="CHAT_ONLY", error_code="write_blocked",
+                chat=(
+                    "This API is read-only. It can return a SELECT query, but it cannot build "
+                    "INSERT, UPDATE, DELETE, DROP, ALTER or TRUNCATE statements."
+                ),
+            )
+
+        # Pure greeting or small talk: answer in chat, never spend a SQL turn on it.
+        if _V1_GREETING.fullmatch(question):
+            chat_system = _build_system_prompt(
+                req.timezone, session_key, execution_mode="chat_only", engine=eng, user_id=uid
+            )
+            res = await generate_with_failover(
+                primary, chat_system, question, temperature=0.2, max_tokens=max_tokens,
+                task_hint={"complexity": "simple", "execution_mode": "chat_only"},
+            )
+            parsed = _parse_json_response(str(res.get("text") or ""))
+            chat = str(parsed.get("chat_response") or res.get("text") or "").strip()
+            return final(
+                "chat", mode="CHAT_ONLY", chat=chat or "How can I help with the database?",
+                model=str(res.get("executed_model") or ""), provider=str(res.get("executed_provider") or ""),
+            )
+
+        system_prompt = _build_system_prompt(
+            req.timezone, session_key,
+            execution_mode="sql_only" if wanted == "sql_only" else "auto",
+            engine=eng, user_id=uid, pack=pack,
+        )
+        period = schema_pack.resolve_period(question, pack)
+        if period:
+            system_prompt += (
+                "\nRESOLVED PERIOD FOR THIS QUESTION: "
+                f"{period}. Use exactly these dates in the date filter, and state them in chat_response.\n"
+            )
+        hint = branches.branch_hint(question)
+        if hint:
+            system_prompt += "\n" + hint
+        stage = "llm"
+        res = await generate_with_failover(
+            primary, system_prompt, question, temperature=0.1, max_tokens=max_tokens,
+            task_hint={"complexity": "sql", "execution_mode": wanted},
+        )
+        parsed = _parse_json_response(str(res.get("text") or ""))
+        llm_mode = str(parsed.get("mode") or "").upper()
+        sql = str(parsed.get("sql") or "").strip()
+        chat = str(parsed.get("chat_response") or "").strip()
+        sql, internal_names = schema_pack.normalize_sql(sql, pack)
+        if internal_names:
+            notes.append(
+                "The query was normalized so it runs on your connection: "
+                + "; ".join(internal_names)
+            )
+        model = str(res.get("executed_model") or "")
+        provider = str(res.get("executed_provider") or "")
+
+        if not sql:
+            return final(
+                "chat", mode="CHAT_ONLY", model=model, provider=provider,
+                chat=chat or (
+                    "I need a clearer question. Tell me the metric, the period and how to group it."
+                ),
+            )
+
+        stage = "validate"
+        ok, err, warns = schema_pack.check_select(sql, pack)
+        if ok:
+            db_err = _explain_ok(eng, sql, pack.dialect)
+            if db_err:
+                ok, err = False, f"The database could not plan the query: {db_err}"
+            else:
+                warnings = warns
+
+        if not ok:
+            repair_question = (
+                "The SQL you produced was rejected by the local checker before it ran.\n"
+                f"Checker error: {err}\nRejected SQL:\n{sql}\n\n"
+                "Return the corrected JSON object only. Use only tables and columns from the schema pack."
+            )
+            try:
+                res2 = await generate_with_failover(
+                    primary, system_prompt, repair_question, temperature=0.0, max_tokens=max_tokens,
+                    task_hint={"complexity": "repair", "execution_mode": "sql_only"},
+                )
+                parsed2 = _parse_json_response(str(res2.get("text") or ""))
+                sql2 = str(parsed2.get("sql") or "").strip()
+                chat2 = str(parsed2.get("chat_response") or "").strip()
+                sql2, _names2 = schema_pack.normalize_sql(sql2, pack)
+                model2 = str(res2.get("executed_model") or model)
+                provider2 = str(res2.get("executed_provider") or provider)
+            except Exception:
+                sql2, chat2, model2, provider2 = "", "", model, provider
+            if sql2:
+                ok2, err2, warns2 = schema_pack.check_select(sql2, pack)
+                if ok2:
+                    db_err2 = _explain_ok(eng, sql2, pack.dialect)
+                    if db_err2 is None:
+                        sql, chat, ok = sql2, (chat2 or chat), True
+                        model, provider = model2, provider2
+                        warnings = warns2
+                    else:
+                        err = f"The database could not plan the query: {db_err2}"
+                else:
+                    err = err2
+            if not ok:
+                return final(
+                    "error", mode="CHAT_ONLY", sql=sql, error_code="invalid_sql",
+                    model=model, provider=provider,
+                    chat=(
+                        "I could not build a SQL query that passes the local checks "
+                        f"({err}). Rephrase the question, or name the table and the columns you mean."
+                    ),
+                )
+
+        mode = "SQL_ONLY" if wanted == "sql_only" else ("SQL_ONLY" if llm_mode == "SQL_ONLY" else "HYBRID")
+        if not chat and mode == "HYBRID":
+            chat = "Query generated from the schema pack. Run it on your side to see the rows."
+        return final(
+            "sql", mode=mode, sql=sql, chat=chat, sql_valid=True, model=model, provider=provider
+        )
+
+    except schema_pack.SchemaPackError as exc:
+        return final(
+            "error", mode="CHAT_ONLY", error_code="schema_pack_error",
+            chat=f"The server schema pack is not usable: {exc}",
+        )
+    except Exception as exc:
+        logger.exception("api v1 ask failed", extra={"request_id": rid})
+        code = "model_unavailable" if stage == "llm" else "internal_error"
+        return final(
+            "error", mode="CHAT_ONLY", error_code=code,
+            chat="The request could not be completed. " + sanitize_error_text(str(exc)),
+        )
+
+
+@app.post("/api/v1/ask")
+async def api_v1_ask(
+    req: AskRequest, request: Request, user: dict[str, Any] = Depends(require_api_client)
+):
+    """Prompt in, SQL out. Returns one JSON object. Never returns rows."""
+    limit = int(os.environ.get("API_RATE_LIMIT", "60"))
+    _enforce_rate_limit(f"v1:{user['id']}", limit=limit, window_seconds=60)
+    async with _QueueSlot():
+        return JSONResponse(await _generate_sql_payload(req, user, _client_ip(request)))
+
+
+class ExecutionReport(BaseModel):
+    """What the caller's database did with the SQL we returned.
+
+    ``status`` is required and typed, so a client cannot send free text in its place.
+    ``error_message`` is untrusted: it is cleaned before it reaches the model or a log.
+    """
+
+    request_id: str = Field(..., min_length=4, max_length=64)
+    status: str = Field(..., pattern="^(ok|empty|error|timeout)$")
+    row_count: int | None = Field(default=None, ge=0, le=100_000_000)
+    elapsed_ms: int | None = Field(default=None, ge=0, le=3_600_000)
+    error_number: int | None = Field(default=None, ge=0, le=1_000_000)
+    error_message: str = Field(default="", max_length=2000)
+    retry: bool = True
+    timezone: str = "Asia/Qatar"
+
+
+async def _handle_execution_report(
+    report: ExecutionReport, user: dict[str, Any], client_ip: str
+) -> dict[str, Any]:
+    """Accept an execution outcome and, for a failure or an empty result, repair once.
+
+    The API never has a database connection here, so the caller is the only source of
+    truth about what the SQL did. A repair is capped by ``API_RETRY_MAX`` (default 1)
+    per request id, so a wrong question cannot loop through the billable model.
+    """
+    started = time.perf_counter()
+    orig = api_store.get_request(report.request_id)
+    if not orig:
+        raise HTTPException(
+            status_code=404,
+            detail="Unknown request id. Send the request_id returned by /api/v1/ask.",
+        )
+
+    status = exec_feedback.classify(report.status, report.row_count)
+    safe_error = exec_feedback.sanitize_error(report.error_number, report.error_message)
+    execution_id = api_store.record_execution(
+        request_id=report.request_id,
+        status=status,
+        row_count=report.row_count,
+        elapsed_ms=report.elapsed_ms,
+        error_number=report.error_number,
+        error_message=safe_error,
+    )
+    auth.record_audit(
+        "api_v1_execution",
+        actor=user,
+        ip_address=client_ip,
+        detail=(
+            f"request={report.request_id} status={status} rows={report.row_count} "
+            f"err={report.error_number or '-'}"
+        ),
+        ok=(status == "ok"),
+    )
+
+    out: dict[str, Any] = {
+        "api_version": "v1",
+        "request_id": report.request_id,
+        "status": status,
+        "retry_attempted": False,
+        "retry_of": None,
+        "attempt": 0,
+        "reason": "",
+        "answer_type": None,
+        "sql": None,
+        "sql_dialect": "",
+        "sql_valid": False,
+        "chat_assistant": "",
+        "warnings": [],
+        "notes": [],
+        "error_code": None,
+        "provider": "",
+        "model": "",
+        "latency_ms": 0,
+    }
+
+    def done(reason: str, **extra: Any) -> dict[str, Any]:
+        out.update(extra)
+        out["reason"] = reason
+        out["latency_ms"] = int((time.perf_counter() - started) * 1000)
+        return out
+
+    if status == "ok":
+        return done("executed_ok")
+    if not report.retry:
+        return done("retry_disabled_by_client")
+    if api_store.execution_retry_count(report.request_id) >= max(
+        0, int(os.environ.get("API_RETRY_MAX", "1"))
+    ):
+        return done("retry_exhausted")
+    if not orig.get("prompt"):
+        return done(
+            "question_not_stored",
+            chat_assistant=(
+                "This server does not store question text (LOG_STORE_QUESTIONS=0), "
+                "so it cannot repair the query. Send the question again."
+            ),
+        )
+    if orig.get("answer_type") != "sql" or not orig.get("sql"):
+        return done("previous_answer_has_no_sql")
+
+    try:
+        pack = schema_pack.load_pack(strict=api_mode())
+        eng = _resolve_engine(user)
+        settings = load_settings()
+        primary = str(settings.get("primary_model", "auto"))
+        max_tokens = int(settings.get("max_output_tokens", 2048))
+        system_prompt = _build_system_prompt(
+            report.timezone,
+            f"retry-{report.request_id}"[:64],
+            execution_mode="auto",
+            engine=eng,
+            user_id=str(user["id"]),
+            pack=pack,
+        )
+        period = schema_pack.resolve_period(orig["prompt"], pack)
+        if period:
+            system_prompt += (
+                "\nRESOLVED PERIOD FOR THIS QUESTION: "
+                f"{period}. Use exactly these dates in the date filter, and state them in chat_response.\n"
+            )
+        hint = branches.branch_hint(orig["prompt"])
+        if hint:
+            system_prompt += "\n" + hint
+
+        repair_question = exec_feedback.build_repair_prompt(
+            question=orig["prompt"],
+            sql=orig["sql"],
+            status=status,
+            error_number=report.error_number,
+            error_message=safe_error,
+            row_count=report.row_count,
+        )
+        res = await generate_with_failover(
+            primary,
+            system_prompt,
+            repair_question,
+            temperature=0.0,
+            max_tokens=max_tokens,
+            task_hint={"complexity": "repair", "execution_mode": "auto"},
+        )
+        parsed = _parse_json_response(str(res.get("text") or ""))
+        sql = str(parsed.get("sql") or "").strip()
+        chat = str(parsed.get("chat_response") or "").strip()
+        sql, internal_names = schema_pack.normalize_sql(sql, pack)
+        model = str(res.get("executed_model") or "")
+        provider = str(res.get("executed_provider") or "")
+        notes = [f"Repaired after the database reported: {status}."]
+        if internal_names:
+            notes.append(
+                "The query was normalized so it runs on your connection: "
+                + "; ".join(internal_names)
+            )
+
+        if not sql:
+            return done(
+                "retry_returned_no_sql",
+                model=model,
+                provider=provider,
+                chat_assistant=chat
+                or "The retry did not produce a query. Rephrase the question, or name the table you mean.",
+            )
+
+        ok, err, warns = schema_pack.check_select(sql, pack)
+        if not ok:
+            return done(
+                "retry_invalid_sql",
+                sql=sql,
+                chat_assistant=f"The retry could not pass the local checks ({err}).",
+                error_code="invalid_sql",
+                model=model,
+                provider=provider,
+            )
+        db_err = _explain_ok(eng, sql, pack.dialect)
+        if db_err:
+            return done(
+                "retry_invalid_sql",
+                sql=sql,
+                chat_assistant=f"The retry could not be planned: {db_err}",
+                error_code="invalid_sql",
+                model=model,
+                provider=provider,
+            )
+
+        new_rid = f"req_{os.urandom(8).hex()}"
+        api_store.record_request(
+            request_id=new_rid,
+            client=str(user.get("username") or user.get("id") or "anonymous"),
+            prompt=orig["prompt"],
+            answer_type="sql",
+            mode=str(parsed.get("mode") or "HYBRID").upper(),
+            sql=sql,
+            schema_version=pack.version,
+            model=model,
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            warnings=warns,
+            ip=client_ip,
+            chat=chat,
+        )
+        api_store.mark_retried(execution_id)
+        return done(
+            f"repaired_after_{status}",
+            request_id=new_rid,
+            retry_attempted=True,
+            retry_of=report.request_id,
+            attempt=api_store.execution_retry_count(report.request_id),
+            answer_type="sql",
+            sql=sql,
+            sql_dialect=pack.dialect,
+            sql_valid=True,
+            chat_assistant=chat
+            or "Retry query generated from the schema pack. Run it again on your side.",
+            warnings=warns,
+            notes=notes,
+            model=model,
+            provider=provider,
+        )
+    except schema_pack.SchemaPackError as exc:
+        return done(
+            "schema_pack_error",
+            error_code="schema_pack_error",
+            chat_assistant=f"The server schema pack is not usable: {exc}",
+        )
+    except Exception as exc:
+        logger.exception("api v1 execution retry failed", extra={"request_id": report.request_id})
+        return done(
+            "internal_error",
+            error_code="internal_error",
+            chat_assistant="The retry could not be completed. " + sanitize_error_text(str(exc)),
+        )
+
+
+@app.post("/api/v1/execution")
+async def api_v1_execution(
+    report: ExecutionReport, request: Request, user: dict[str, Any] = Depends(require_api_client)
+):
+    """Execution outcome in, repaired SQL out. One repair per request id.
+
+    Call it after you run the SQL from /api/v1/ask:
+    ``{"request_id": "req_...", "status": "error", "error_number": 207,
+    "error_message": "Invalid column name 'BranchNamee'."}``
+    """
+    limit = int(os.environ.get("API_RETRY_LIMIT", "30"))
+    _enforce_rate_limit(f"v1exec:{user['id']}", limit=limit, window_seconds=60)
+    async with _QueueSlot():
+        return JSONResponse(await _handle_execution_report(report, user, _client_ip(request)))
+
+
+@app.get("/api/v1/executions/{request_id}")
+async def api_v1_executions(request_id: str, user: dict[str, Any] = Depends(require_roles("admin"))):
+    """Support view: every execution outcome logged for one request id."""
+    return JSONResponse({"request_id": request_id, "executions": api_store.executions(request_id)})
+
+
+@app.post("/api/v1/feedback")
+async def api_v1_feedback(
+    payload: FeedbackRequest, user: dict[str, Any] = Depends(require_api_client)
+):
+    """One thumbs up or down per request id."""
+    status = api_store.add_feedback(payload.request_id, payload.rating, payload.comment)
+    if status == "ok":
+        return JSONResponse({"status": "recorded"}, status_code=201)
+    if status == "duplicate":
+        raise HTTPException(status_code=409, detail="This request already has a vote.")
+    raise HTTPException(status_code=404, detail="Unknown request id.")
+
+
+@app.get("/api/v1/feedback/stats")
+async def api_v1_feedback_stats(
+    days: int = 30, user: dict[str, Any] = Depends(require_roles("admin", "analyst"))
+):
+    return JSONResponse(api_store.feedback_stats(days=days))
+
+
+@app.get("/api/v1/schema")
+async def api_v1_schema(user: dict[str, Any] = Depends(require_api_client)):
+    """The exact structure the model receives, plus its version and checksum."""
+    pack = schema_pack.load_pack(strict=api_mode())
+    return JSONResponse(
+        {
+            "version": pack.version,
+            "checksum": pack.checksum,
+            "tables": pack.tables,
+            "coverage": pack.coverage_text(),
+            "ddl": pack.ddl,
+            "semantics": pack.semantics,
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
 # Auth & Enterprise User Management API
 # ---------------------------------------------------------------------------
 class BootstrapRequest(BaseModel):
@@ -1367,7 +2404,11 @@ def _set_auth_cookie(response: Response, token: str, request: Request) -> None:
 
 @app.get("/api/health")
 async def api_health():
-    return {"status": "ok", "uptime_seconds": round(time.monotonic() - _STARTED_AT, 1)}
+    return {
+        "status": "ok",
+        "uptime_seconds": round(time.monotonic() - _STARTED_AT, 1),
+        "queue": _queue_stats(),
+    }
 
 
 @app.get("/api/ready")
@@ -1737,11 +2778,14 @@ async def api_clear_session(payload: dict[str, Any], user: dict[str, Any] = Depe
 @app.get("/api/databases")
 async def api_databases(user: dict[str, Any] = Depends(get_current_user)):
     eng = _resolve_engine(user)
+    pack = _pack_when_no_database(eng)
     return {
         "databases": eng.list_summary(),
         "staging": eng.list_staging_summary(),
-        "schema": eng.schema,
+        "schema": _pack_schema_view(pack) if pack is not None else eng.schema,
         "has_retail_schema": eng.has_retail_schema(),
+        "schema_version": pack.version if pack is not None else "",
+        "sql_dialect": pack.dialect if pack is not None else "duckdb",
     }
 
 
@@ -1964,6 +3008,15 @@ async def api_delete_db(db_id: str, request: Request, user: dict[str, Any] = Dep
         raise HTTPException(404, f"Database {db_id} not found")
     auth.record_audit("db_removed", actor=user, ip_address=_client_ip(request), detail=f"db_id={db_id}")
     return {"databases": eng.list_summary(), "schema": eng.schema}
+
+
+try:
+    from voice import is_voice_enabled as _is_voice_enabled
+    if _is_voice_enabled():
+        from voice.router import router as _voice_router
+        app.include_router(_voice_router)
+except Exception as _voice_exc:  # pragma: no cover
+    logger.warning("Voice layer not mounted: %s", _voice_exc)
 
 
 if __name__ == "__main__":

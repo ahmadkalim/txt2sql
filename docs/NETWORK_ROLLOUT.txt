@@ -1,0 +1,202 @@
+===============================================================================
+NETWORK ROLLOUT - PUT THE API ON THE OFFICE NETWORK SAFELY
+===============================================================================
+
+Short answer: do NOT start with the main server and an open port.
+Do the first network test with ONE client computer, HTTPS on, and a firewall
+rule that allows that one address only. Then widen it.
+
+Why this order: the main server is shared, and a mistake here is visible to
+everyone. A one-client test is easy to stop and easy to undo.
+
+
+===============================================================================
+1. WHAT PROTECTS THE API NOW
+===============================================================================
+
+Five locks, all on by default in run_api_network.bat:
+
+  1. API key          X-API-Key must match a hashed key. No key, no answer.
+  2. Client list      API_ALLOWED_IPS must hold the client address.
+  3. Firewall rule    Windows allows port 8443 from named addresses only.
+  4. HTTPS            The key and the question travel encrypted.
+  5. Rate limit       API_RATE_LIMIT=30 requests per minute per client.
+
+Plus: API_MODE=1 turns off uploads, database attach, the /docs page and the
+local admin fallback.
+
+Important: this API has NO connection to SQL Server and returns NO rows. A
+compromised API can spend model calls and read its own logs; it cannot read
+your BI_Data tables. Keep it that way: never put a SQL Server password in
+this folder.
+
+
+===============================================================================
+2. BEFORE YOU TOUCH THE MAIN SERVER
+===============================================================================
+
+  [ ] Pick a client computer that will call the API. Note its IPv4 address.
+  [ ] Make one API key for that application (not the admin key):
+          python new_api_key.py venix.admin dashboard
+      The key is appended to logs\API_CREDENTIALS.txt. Give it to the client
+      owner only. Do not email it in clear text.
+  [ ] Make the HTTPS certificate:
+          make_cert.bat
+      or, from Git Bash:
+          mkdir -p certs
+          openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
+            -keyout certs/api.key -out certs/api.crt -subj "/CN=venix-api" \
+            -addext "subjectAltName=IP:127.0.0.1,IP:192.168.22.106,DNS:localhost,DNS:venix-api"
+  [ ] Copy certs\api.crt to the client computer.
+  [ ] Ask the client owner to import it (admin PowerShell on the client):
+          certutil -addstore -f Root api.crt
+      Check the certificate thumbprint with them first. Do not skip this: an
+      unverified certificate means the client cannot tell a fake server.
+  [ ] Tell the server users about the test window.
+
+If you can, run the same test once on a spare computer first. The steps below
+are the same; only the address changes.
+
+
+===============================================================================
+3. TEST ON THE MAIN SERVER - ONE CLIENT ONLY
+===============================================================================
+
+Run these on the main server, in an admin PowerShell.
+
+Step 1. Open the port for the one test client only.
+
+  .\allow-client.ps1 -ClientIP 192.168.22.50
+
+  Replace 192.168.22.50 with the client address. The script makes this rule:
+
+  New-NetFirewallRule -DisplayName "Venix SQL API 8443" -Direction Inbound `
+    -Protocol TCP -LocalPort 8443 -RemoteAddress 192.168.22.50 `
+    -Action Allow -Profile Domain,Private
+
+  Do not use "Any". Both the firewall and the API must name the same address.
+
+Step 2. Open a command window in the API folder and set the same client list.
+
+  set API_ALLOWED_IPS=192.168.22.50
+  run_api_network.bat
+
+  The window shows: Listen on https://192.168.22.106:8443 clients: ...
+  Keep this window open. You see every request in it.
+
+Step 3. From the client computer, test the health route. No key needed.
+
+  curl.exe -sS https://192.168.22.106:8443/api/health
+
+  Expect 200 and a small JSON body. If the certificate is not trusted yet,
+  use -k for this one check only, then fix the trust before you send the key.
+
+Step 4. From the client, test that a missing key is refused.
+
+  curl.exe -sS -o NUL -w "%{http_code}\n" -X POST ^
+    https://192.168.22.106:8443/api/v1/ask ^
+    -H "Content-Type: application/json" ^
+    -d "{\"prompt\":\"top 10 branches by net sales last month\"}"
+
+  Expect 401. If you get 200, stop and tell me.
+
+Step 5. From the client, ask one real question with the key.
+
+  set KEY=sc_...            (the dashboard key from the credentials file)
+  curl.exe -sS -X POST https://192.168.22.106:8443/api/v1/ask ^
+    -H "Content-Type: application/json" -H "X-API-Key: %KEY%" ^
+    -d "{\"prompt\":\"top 10 branches by net sales last month\"}"
+
+  Expect answer_type "sql", a T-SQL SELECT, and no rows. Takes 8 to 35
+  seconds, because a language model writes the query.
+
+Step 6. Send one execution result back, to prove the retry loop works.
+
+  curl.exe -sS -X POST https://192.168.22.106:8443/api/v1/execution ^
+    -H "Content-Type: application/json" -H "X-API-Key: %KEY%" ^
+    -d "{\"request_id\":\"req_FROM_STEP_5\",\"status\":\"ok\",\"row_count\":10}"
+
+  Expect "reason": "executed_ok".
+
+Step 7. Test the client allow-list. From a computer that is NOT on the list:
+
+  curl.exe -sS -o NUL -w "%{http_code}\n" https://192.168.22.106:8443/api/health
+
+  Expect a timeout or a refused connection, because the firewall drops it.
+  A 403 means the firewall passed it but the API blocked it. Both are fine.
+
+Step 8. Stop the test. Press Ctrl+C in the API window. Keep the firewall rule
+only if you go straight to the real client; otherwise remove it:
+
+  Remove-NetFirewallRule -DisplayName "Venix SQL API 8443"
+
+
+===============================================================================
+4. CHECK THE LOGS AFTER THE FIRST CALLS
+===============================================================================
+
+In the API folder, on the server:
+
+  python check_api_logs.py
+
+It prints the 10 newest requests, execution reports and security events. The
+database is opened read-only, so it cannot change live data.
+
+A good first test looks like this:
+
+  api_requests      one row, answer_type=sql, ip=<client address>, ms=8000..35000
+  api_executions    one row, status=ok, row_count=10, retried=0
+  security_audit    api_v1_ask ok=1, then api_v1_execution ok=1
+
+Check these five things:
+
+  1. ip shows the CLIENT address. If it shows 127.0.0.1, a proxy on the server
+     is sending the calls. Tell me before you go on.
+  2. answer_type is sql, not error or blocked. error_code says why if it is not.
+  3. latency_ms is 8000 to 35000. A value near 1 means no model ran.
+  4. security_audit shows no api_ip_blocked. If it does, API_ALLOWED_IPS and the
+     firewall hold a different address.
+  5. error_code and error_message hold no cell values, only names and numbers.
+
+The step-5 call (no key) makes NO api_requests row: it is refused before the
+question is stored. That is correct. You can also read the raw files:
+
+  logs\sessions\api_requests.jsonl   one JSON line per ask: question, SQL, type, ip, ms
+  logs\api_state.db                  api_requests, api_executions, api_feedback
+  logs\console_state.db              security_audit
+
+Nothing in these files holds a row value from your database. Only the question
+text, the SQL text, the client address, timing and error numbers.
+
+
+===============================================================================
+5. IF SOMETHING IS WRONG
+===============================================================================
+
+  * Stop the API: Ctrl+C in its window. The port closes at once.
+  * Close the door: Remove-NetFirewallRule -DisplayName "Venix SQL API 8443"
+  * Revoke a key: in the console, or set the key inactive in api_keys, then
+    check that /api/v1/ask returns 401.
+  * Look at what happened: python check_api_logs.py (question text, type, SQL,
+    latency, execution status, row count, error number, security events).
+    Neither holds row values.
+  * A 401 is a key problem. A 403 is an address problem. A 429 is the rate
+    limit. A 500 is a server fault: read the window output.
+
+
+===============================================================================
+6. RULES FOR THE MAIN SERVER
+===============================================================================
+
+  * Do not bind 0.0.0.0. Bind the one LAN address, as run_api_network.bat does.
+  * Do not start with an empty API_ALLOWED_IPS. The file refuses to start.
+  * Do not use HTTP. The API key would travel in clear text on the LAN.
+  * Do not run the API as a domain administrator. Use a normal service account.
+  * Do not put a SQL Server login, a .env with database secrets, or the BI
+    database file on this machine. The API writes SQL text only.
+  * Do not add the client address list "just for now". Widen it one address at
+    a time, and write down who each address is.
+  * Keep the credentials file out of git. logs\ and certs\ are ignored.
+
+When the one-client test passes, repeat Step 1 and Step 2 with the real client
+list, and give each application its own key.

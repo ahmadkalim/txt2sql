@@ -12,6 +12,7 @@ ENV/
 .env
 .env.local
 .env.*
+!.env.example
 *.env
 settings.json
 
@@ -28,6 +29,15 @@ uploads/
 # Logs & runtime state
 logs/
 *.log
+
+# HTTPS certificates and private keys
+certs/
+*.pem
+*.key
+
+# Generated host setup output (client folders contain API keys)
+clients/
+allowed_ips.txt
 
 # Session and cache
 .sessions/

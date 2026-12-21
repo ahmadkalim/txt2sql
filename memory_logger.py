@@ -19,7 +19,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-LOGS_DIR = Path(__file__).resolve().parent / "logs" / "sessions"
+LOGS_DIR = (
+    Path("/tmp/logs/sessions")
+    if os.environ.get("VERCEL")
+    else (Path(__file__).resolve().parent / "logs" / "sessions")
+)
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 _LOG_LOCK = threading.RLock()

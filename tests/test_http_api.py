@@ -123,6 +123,26 @@ class PublicSurfaceTests(ApiTestCase):
         self.assertEqual(_new_client().get("/api/auth/sso/login").status_code, 404)
 
 
+class ExecutionReportHttpTests(ApiTestCase):
+    def test_execution_endpoint_requires_auth(self):
+        anon = _new_client()
+        response = anon.post("/api/v1/execution", json={"request_id": "req_anon_1", "status": "ok"})
+        self.assertEqual(response.status_code, 401)
+
+    def test_unknown_request_id_is_404(self):
+        response = self.client.post(
+            "/api/v1/execution",
+            json={"request_id": "req_missing_1", "status": "ok", "row_count": 1},
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_status_must_be_a_known_flag(self):
+        response = self.client.post(
+            "/api/v1/execution", json={"request_id": "req_bad_1", "status": "maybe"}
+        )
+        self.assertEqual(response.status_code, 422)
+
+
 class SignInDisabledTests(unittest.TestCase):
     """AUTH_REQUIRED=0 (the shipped default): no sign-in screen, local administrator."""
 

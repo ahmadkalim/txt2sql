@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Venix SQL Assistant</title>
+<style>
+  :root { --bg:#f4f6f9; --card:#ffffff; --ink:#1c2733; --muted:#5b6b7c; --line:#d9e1ea;
+          --accent:#0b6bcb; --accent-ink:#ffffff; --ok:#0f7b3f; --bad:#b3261e; --warn:#8a5a00; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: "Segoe UI", Tahoma, Arial, sans-serif; background:var(--bg); color:var(--ink); }
+  .wrap { max-width: 940px; margin: 0 auto; padding: 22px 16px 60px; }
+  header h1 { font-size: 22px; margin: 0 0 2px; }
+  header p { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:14px; }
+  label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
+  input[type=text], input[type=password], input[type=number], textarea {
+    width:100%; font:inherit; color:var(--ink); background:#fff;
+    border:1px solid var(--line); border-radius:8px; padding:9px 10px; }
+  textarea { resize: vertical; min-height:78px; }
+  input:focus, textarea:focus { outline:2px solid #9cc7f0; border-color:var(--accent); }
+  .row { display:flex; gap:10px; flex-wrap:wrap; }
+  .row > div { flex:1 1 220px; }
+  button {
+    font:inherit; font-weight:600; border:0; border-radius:8px; padding:10px 16px;
+    background:var(--accent); color:var(--accent-ink); cursor:pointer; }
+  button:disabled { opacity:.55; cursor:default; }
+  button.secondary { background:#e7edf4; color:var(--ink); }
+  button.warn { background:#f0e2c4; color:var(--warn); }
+  button.danger { background:#f5d9d7; color:var(--bad); }
+  button.small { padding:6px 11px; font-size:12px; }
+  .actions { display:flex; gap:10px; align-items:center; margin-top:12px; flex-wrap:wrap; }
+  .status { font-size:13px; color:var(--muted); }
+  .status.bad { color:var(--bad); font-weight:600; }
+  details.settings { margin-bottom:14px; }
+  details.settings summary { cursor:pointer; color:var(--muted); font-size:13px; margin-bottom:10px; }
+  .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:700; }
+  .badge.sql { background:#dff3e6; color:var(--ok); }
+  .badge.chat { background:#e3ecf8; color:var(--accent); }
+  .badge.blocked, .badge.error { background:#f9dedc; color:var(--bad); }
+  pre.sql {
+    background:#0f1b26; color:#e8f1f8; border-radius:8px; padding:12px 14px;
+    white-space:pre-wrap; word-break:break-word; font: 13px/1.5 Consolas, "Courier New", monospace;
+    margin:8px 0 0; max-height:360px; overflow:auto; }
+  .meta { font-size:12px; color:var(--muted); margin-top:10px; }
+  .chat { background:#eef5fb; border-left:4px solid var(--accent); padding:10px 12px; border-radius:6px; margin-top:10px; white-space:pre-wrap; }
+  .note { font-size:13px; margin-top:10px; }
+  .note.bad { color:var(--bad); }
+  .note.ok { color:var(--ok); }
+  .hidden { display:none !important; }
+  h2 { font-size:15px; margin:0 0 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Venix SQL Assistant</h1>
+    <p>Ask a question in plain words. You get a SQL Server query and a short reply. Run the query yourself.</p>
+  </header>
+
+  <details class="settings" id="settings">
+    <summary>Connection settings (server address and API key)</summary>
+    <div class="card">
+      <div class="row">
+        <div>
+          <label for="server">Server address</label>
+          <input type="text" id="server" spellcheck="false" autocomplete="off">
+        </div>
+        <div>
+          <label for="key">API key</label>
+          <input type="password" id="key" spellcheck="false" autocomplete="off">
+        </div>
+      </div>
+      <div class="actions">
+        <button class="secondary small" id="saveSettings" type="button">Save settings</button>
+        <span class="status" id="connStatus"></span>
+      </div>
+    </div>
+  </details>
+
+  <div class="card">
+    <label for="prompt">Your question</label>
+    <textarea id="prompt" placeholder="For example: top 5 branches by net sales last month"></textarea>
+    <div class="actions">
+      <button id="askBtn" type="button">Ask</button>
+      <span class="status" id="askStatus">Ctrl+Enter to send</span>
+    </div>
+  </div>
+
+  <div class="card hidden" id="resultCard">
+    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px;">
+      <span class="badge" id="answerBadge"></span>
+      <span class="status" id="answerMeta"></span>
+    </div>
+    <div id="chatBox" class="chat hidden"></div>
+    <div id="sqlWrap" class="hidden">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-top:4px;">
+        <label style="margin:0;">SQL query to run</label>
+        <button class="secondary small" id="copySql" type="button">Copy SQL</button>
+      </div>
+      <pre class="sql" id="sqlBox"></pre>
+    </div>
+    <div class="note bad hidden" id="errorNote"></div>
+    <div class="note hidden" id="warnNote"></div>
+    <div class="meta" id="resultMeta"></div>
+
+    <div id="reportBox" class="hidden" style="margin-top:16px; border-top:1px solid var(--line); padding-top:14px;">
+      <h2>What happened when you ran this query?</h2>
+      <div class="actions" style="margin-top:0;">
+        <button class="secondary small" id="btnOk" type="button">It worked</button>
+        <button class="warn small" id="btnEmpty" type="button">It returned no rows</button>
+        <button class="danger small" id="btnErr" type="button">It failed with an error</button>
+      </div>
+      <div id="okForm" class="row hidden" style="margin-top:10px;">
+        <div>
+          <label for="rowCount">How many rows came back? (optional)</label>
+          <input type="number" id="rowCount" min="0">
+        </div>
+        <div style="flex:0 0 auto; align-self:flex-end;">
+          <button class="small" id="sendOk" type="button">Send result</button>
+        </div>
+      </div>
+      <div id="errForm" class="hidden" style="margin-top:10px;">
+        <div class="row">
+          <div style="flex:0 1 160px;">
+            <label for="errNum">SQL error number (optional)</label>
+            <input type="number" id="errNum">
+          </div>
+          <div>
+            <label for="errMsg">Error message (first line, no data values)</label>
+            <input type="text" id="errMsg" maxlength="350" placeholder="Invalid column name 'BranchNamee'.">
+          </div>
+        </div>
+        <div class="actions">
+          <button class="small" id="sendErr" type="button">Send error and ask for a fix</button>
+        </div>
+      </div>
+      <div class="status" id="reportStatus" style="margin-top:8px;"></div>
+    </div>
+  </div>
+
+  <div class="card" id="chatOnlyCard" style="display:none;">
+    <div class="chat" id="chatOnlyBox"></div>
+  </div>
+</div>
+
+<script>
+// Default connection values. The host setup fills these in for each colleague.
+var DEFAULT_SERVER = "__SERVER_URL__";
+var DEFAULT_KEY = "__API_KEY__";
+if (DEFAULT_SERVER.indexOf("__") === 0) DEFAULT_SERVER = "https://192.168.22.106:8443";
+if (DEFAULT_KEY.indexOf("__") === 0) DEFAULT_KEY = "";
+
+var state = { requestId: null, hasSql: false, busy: false };
+var $ = function (id) { return document.getElementById(id); };
+
+function loadSettings() {
+  var server = localStorage.getItem("venix_server") || DEFAULT_SERVER;
+  var key = localStorage.getItem("venix_key") || DEFAULT_KEY;
+  $("server").value = server;
+  $("key").value = key;
+  checkHealth();
+}
+
+function saveSettings() {
+  localStorage.setItem("venix_server", $("server").value.trim().replace(/\/+$/, ""));
+  localStorage.setItem("venix_key", $("key").value.trim());
+  $("connStatus").textContent = "Saved.";
+  $("connStatus").className = "status";
+  checkHealth();
+}
+
+function apiBase() { return $("server").value.trim().replace(/\/+$/, ""); }
+function apiKey() { return $("key").value.trim(); }
+
+function checkHealth() {
+  var base = apiBase();
+  if (!base) return;
+  $("connStatus").textContent = "Checking server...";
+  $("connStatus").className = "status";
+  fetch(base + "/api/health", { cache: "no-store" })
+    .then(function (res) { return res.json().then(function (j) { return { ok: res.ok, body: j }; }); })
+    .then(function (r) {
+      if (r.ok && r.body && r.body.status === "ok") {
+        var q = r.body.queue || {};
+        var extra = "";
+        if (q.limit) extra = " (model slots " + q.running + "/" + q.limit + ", waiting " + q.waiting + ")";
+        $("connStatus").textContent = "Server is reachable" + extra + ".";
+        $("connStatus").className = "status";
+      } else {
+        $("connStatus").textContent = "Server answered with a problem.";
+        $("connStatus").className = "status bad";
+      }
+    })
+    .catch(function () {
+      $("connStatus").textContent = "Cannot reach the server. Check the address, the network, and the certificate (run START_HERE.bat).";
+      $("connStatus").className = "status bad";
+    });
+}
+
+function setAskStatus(text, bad) {
+  $("askStatus").textContent = text;
+  $("askStatus").className = "status" + (bad ? " bad" : "");
+}
+
+function apiPost(path, body) {
+  return fetch(apiBase() + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-API-Key": apiKey() },
+    body: JSON.stringify(body)
+  }).then(function (res) {
+    return res.text().then(function (txt) {
+      var data = null;
+      try { data = JSON.parse(txt); } catch (e) { data = null; }
+      if (!res.ok) {
+        var detail = (data && (data.detail || data.error)) || ("HTTP " + res.status);
+        if (res.status === 401) detail = "Wrong or missing API key. Open Connection settings and check the key.";
+        else if (res.status === 403) detail = "This computer is not allowed to use the server. Ask the host to add its IP address.";
+        else if (res.status === 429) detail = "Too many questions in one minute. Wait a moment and try again.";
+        else if (res.status === 503) detail = "The server is busy with other questions. Wait a few seconds and try again.";
+        var err = new Error(detail);
+        err.status = res.status;
+        throw err;
+      }
+      return data || {};
+    });
+  });
+}
+
+function showAnswer(data) {
+  $("resultCard").classList.remove("hidden");
+  var kind = String(data.answer_type || "error").toLowerCase();
+  $("answerBadge").textContent = kind.toUpperCase();
+  $("answerBadge").className = "badge " + (kind === "sql" ? "sql" : kind === "chat" ? "chat" : "blocked");
+  $("answerMeta").textContent =
+    (data.latency_ms ? data.latency_ms + " ms" : "") +
+    (data.model ? "  -  " + data.model : "");
+
+  var chat = data.chat_assistant || "";
+  $("chatBox").textContent = chat;
+  $("chatBox").classList.toggle("hidden", !chat);
+
+  var sql = data.sql || "";
+  $("sqlBox").textContent = sql;
+  $("sqlWrap").classList.toggle("hidden", kind !== "sql" || !sql);
+
+  var errText = "";
+  if (graphError(data)) errText = graphError(data);
+  if (data.error_code && kind !== "sql") errText = (errText ? errText + " " : "") + "Code: " + data.error_code;
+  $("errorNote").textContent = errText;
+  $("errorNote").classList.toggle("hidden", !errText);
+
+  var warns = (data.warnings || []).concat(data.notes || []);
+  $("warnNote").textContent = warns.length ? "Notes: " + warns.join(" | ") : "";
+  $("warnNote").classList.toggle("hidden", !warns.length);
+
+  $("resultMeta").textContent = "Request id: " + (data.request_id || "") +
+    (data.retry_of ? "   (repair of " + data.retry_of + ")" : "");
+
+  state.requestId = data.request_id || null;
+  state.hasSql = kind === "sql" && !!sql;
+  $("reportBox").classList.toggle("hidden", !state.hasSql);
+  $("okForm").classList.add("hidden");
+  $("errForm").classList.add("hidden");
+  $("reportStatus").textContent = "";
+  $("btnOk").disabled = false;
+  $("btnEmpty").disabled = false;
+  $("btnErr").disabled = false;
+  if (state.hasSql) {
+    var hint = data.retry_attempted
+      ? "This is the repaired query. Run it and tell the server what happened."
+      : "Run the query on your side, then tell the server what happened.";
+    $("reportStatus").textContent = hint;
+  }
+}
+
+function graphError(data) {
+  if (!data) return "";
+  if (data.answer_type === "error" || data.answer_type === "blocked") {
+    if (data.chat_assistant) return data.chat_assistant;
+  }
+  return "";
+}
+
+function ask() {
+  if (state.busy) return;
+  var prompt = $("prompt").value.trim();
+  if (!prompt) { setAskStatus("Type a question first.", true); return; }
+  if (!apiKey()) { setAskStatus("Enter the API key in Connection settings.", true); $("settings").open = true; return; }
+  state.busy = true;
+  $("askBtn").disabled = true;
+  setAskStatus("Sending... the server may take a few seconds. If other people are asking, your question waits in line.");
+  var started = Date.now();
+  apiPost("/api/v1/ask", { prompt: prompt })
+    .then(function (data) {
+      var secs = ((Date.now() - started) / 1000).toFixed(1);
+      setAskStatus("Answer received in " + secs + " s.");
+      showAnswer(data);
+    })
+    .catch(function (err) {
+      setAskStatus(err.message || "Request failed.", true);
+    })
+    .then(function () {
+      state.busy = false;
+      $("askBtn").disabled = false;
+    });
+}
+
+function sendReport(body) {
+  if (!state.requestId) return;
+  $("btnOk").disabled = true;
+  $("btnEmpty").disabled = true;
+  $("btnErr").disabled = true;
+  $("reportStatus").textContent = "Sending result...";
+  body.request_id = state.requestId;
+  apiPost("/api/v1/execution", body)
+    .then(function (data) {
+      if (data.retry_attempted && data.sql) {
+        $("reportStatus").textContent = "The server repaired the query. Run the new one below.";
+        showAnswer(data);
+      } else if (data.reason === "executed_ok") {
+        $("reportStatus").textContent = "Thanks. The result was recorded.";
+      } else if (data.reason === "retry_exhausted") {
+        $("reportStatus").textContent = "This question already used its one repair. Ask it again in different words.";
+        $("btnOk").disabled = false;
+      } else {
+        $("reportStatus").textContent = "Recorded (" + (data.reason || "done") + ").";
+        $("btnOk").disabled = false;
+      }
+    })
+    .catch(function (err) {
+      $("reportStatus").textContent = err.message || "Could not send the result.";
+      $("btnOk").disabled = false;
+      $("btnEmpty").disabled = false;
+      $("btnErr").disabled = false;
+    });
+}
+
+$("saveSettings").addEventListener("click", saveSettings);
+$("askBtn").addEventListener("click", ask);
+$("prompt").addEventListener("keydown", function (e) {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ask(); }
+});
+$("copySql").addEventListener("click", function () {
+  var text = $("sqlBox").textContent;
+  function done() { $("copySql").textContent = "Copied"; setTimeout(function () { $("copySql").textContent = "Copy SQL"; }, 1500); }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done, fallback);
+  } else { fallback(); }
+  function fallback() {
+    var ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); done(); } catch (e) { alert("Select the SQL text and copy it manually."); }
+    document.body.removeChild(ta);
+  }
+});
+$("btnOk").addEventListener("click", function () {
+  $("okForm").classList.remove("hidden"); $("errForm").classList.add("hidden");
+});
+$("btnEmpty").addEventListener("click", function () {
+  sendReport({ status: "empty", row_count: 0 });
+});
+$("btnErr").addEventListener("click", function () {
+  $("errForm").classList.remove("hidden"); $("okForm").classList.add("hidden");
+});
+$("sendOk").addEventListener("click", function () {
+  var raw = $("rowCount").value.trim();
+  var body = { status: "ok" };
+  if (raw !== "") body.row_count = parseInt(raw, 10) || 0;
+  sendReport(body);
+});
+$("sendErr").addEventListener("click", function () {
+  var msg = $("errMsg").value.trim();
+  if (!msg) { $("reportStatus").textContent = "Type the first line of the SQL error message."; return; }
+  var body = { status: "error", error_message: msg.slice(0, 350) };
+  var num = parseInt($("errNum").value, 10);
+  if (!isNaN(num)) body.error_number = num;
+  sendReport(body);
+});
+
+loadSettings();
+</script>
+</body>
+</html>

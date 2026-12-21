@@ -4,6 +4,7 @@ Never fakes success or silently runs a different model without reporting execute
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
@@ -29,6 +30,7 @@ load_dotenv(ENV_PATH, override=False)
 
 _ORIG_ASYNC_CLIENT = httpx.AsyncClient
 _SHARED_CLIENT: httpx.AsyncClient | None = None
+_SHARED_CLIENT_LOOP: object | None = None
 _SETTINGS_LOCK = threading.RLock()
 _COOLDOWN_LOCK = threading.RLock()
 
@@ -65,15 +67,20 @@ class _ClientScope:
         self._transient: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> httpx.AsyncClient:
-        global _SHARED_CLIENT
+        global _SHARED_CLIENT, _SHARED_CLIENT_LOOP
         if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
             self._transient = httpx.AsyncClient(timeout=self.timeout)
             return await self._transient.__aenter__()
-        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed:
+        loop = asyncio.get_running_loop()
+        # A pooled client is bound to the loop that created it. If the loop changed
+        # (test client, server restart, reload), make a new client instead of failing
+        # every provider call with "Event loop is closed".
+        if _SHARED_CLIENT is None or _SHARED_CLIENT.is_closed or _SHARED_CLIENT_LOOP is not loop:
             _SHARED_CLIENT = _ORIG_ASYNC_CLIENT(
                 timeout=self.timeout,
                 limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
             )
+            _SHARED_CLIENT_LOOP = loop
         return _SHARED_CLIENT
 
     async def __aexit__(self, *exc: Any) -> bool:

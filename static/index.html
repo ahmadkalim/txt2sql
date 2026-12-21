@@ -1254,5 +1254,17 @@ $('q').addEventListener('drop', ev => {
 
 init();
 </script>
+<script>
+fetch('/api/voice/models').then(r => {
+  if (!r.ok) return;
+  const css = document.createElement('link');
+  css.rel = 'stylesheet'; css.href = '/static/voice/voice-styles.css';
+  document.head.appendChild(css);
+  ['/static/voice/voice-orb.js', '/static/voice/voice-vad.js', '/static/voice/voice-app.js'].reduce(
+    (p, src) => p.then(() => new Promise((res) => { const s = document.createElement('script'); s.src = src; s.onload = res; document.body.appendChild(s); })),
+    Promise.resolve()
+  );
+}).catch(() => {});
+</script>
 </body>
 </html>

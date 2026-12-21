@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -42,6 +43,11 @@ def setUpModule() -> None:
         _TEST_IO[name] = p
     from providers import _COOLDOWN_UNTIL as _cooldowns
     _cooldowns.clear()
+
+    # These tests exercise the DuckDB workspace path, not the pack-only console path.
+    import app  # noqa: F401  (import first so the env var is read at call time)
+
+    os.environ["CONSOLE_SCHEMA_ONLY"] = "0"
 
 
 def tearDownModule() -> None:

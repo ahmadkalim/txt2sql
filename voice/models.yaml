@@ -1,0 +1,136 @@
+# Verified free-tier / open-access model IDs per provider docs.
+# All providers use OpenAI-compatible chat/completions endpoints via voice/gateway.py.
+
+models:
+  - id: gemini_flash
+    label: "Google Gemini 2.5 Flash"
+    provider: gemini
+    model_id: "gemini-2.5-flash"
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+    api_key_env: "GEMINI_API_KEY"
+    supports_arabic: true
+    timeout_s: 9.0
+    cooldown_s: 20.0
+    enabled: true
+    priority: 1
+
+  - id: gemini_flash_lite
+    label: "Google Gemini 3.5 Flash-Lite"
+    provider: gemini
+    model_id: "gemini-3.5-flash-lite"
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+    api_key_env: "GEMINI_API_KEY"
+    supports_arabic: true
+    timeout_s: 9.0
+    cooldown_s: 20.0
+    enabled: true
+    priority: 2
+
+  - id: groq_qwen
+    label: "Groq Qwen 3.8 27B"
+    provider: groq
+    model_id: "qwen/qwen3.8-27b"
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: "GROQ_API_KEY"
+    supports_arabic: true
+    timeout_s: 5.0
+    cooldown_s: 25.0
+    enabled: true
+    priority: 3
+
+  - id: groq_gpt_oss_120b
+    label: "Groq GPT-OSS 120B"
+    provider: groq
+    model_id: "openai/gpt-oss-120b"
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: "GROQ_API_KEY"
+    supports_arabic: true
+    timeout_s: 5.0
+    cooldown_s: 25.0
+    enabled: true
+    priority: 4
+
+  - id: groq_gpt_oss_20b
+    label: "Groq GPT-OSS 20B"
+    provider: groq
+    model_id: "openai/gpt-oss-20b"
+    base_url: "https://api.groq.com/openai/v1"
+    api_key_env: "GROQ_API_KEY"
+    supports_arabic: true
+    timeout_s: 5.0
+    cooldown_s: 25.0
+    enabled: true
+    priority: 5
+
+  - id: mistral_small
+    label: "Mistral Small (needs paid plan)"
+    provider: mistral
+    model_id: "mistral-small-latest"
+    base_url: "https://api.mistral.ai/v1"
+    api_key_env: "MISTRAL_API_KEY"
+    supports_arabic: true
+    timeout_s: 8.0
+    cooldown_s: 25.0
+    # The current key gets HTTP 402 (no API budget). Enable after adding a plan.
+    enabled: false
+    priority: 6
+
+  - id: openrouter_free
+    label: "OpenRouter Free Router"
+    provider: openrouter
+    model_id: "openrouter/free"
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: "OPENROUTER_API_KEY"
+    supports_arabic: true
+    timeout_s: 5.0
+    cooldown_s: 30.0
+    enabled: true
+    priority: 7
+
+  - id: openrouter_nemotron_free
+    label: "OpenRouter Nemotron 550B (Free)"
+    provider: openrouter
+    model_id: "nvidia/nemotron-3-ultra-550b-a55b:free"
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: "OPENROUTER_API_KEY"
+    supports_arabic: true
+    timeout_s: 5.0
+    cooldown_s: 30.0
+    enabled: false
+    priority: 8
+
+  - id: cerebras_gpt_oss
+    label: "Cerebras GPT-OSS 120B"
+    provider: cerebras
+    model_id: "gpt-oss-120b"
+    base_url: "https://api.cerebras.ai/v1"
+    api_key_env: "CEREBRAS_API_KEY"
+    supports_arabic: true
+    timeout_s: 5.0
+    cooldown_s: 25.0
+    enabled: true
+    priority: 9
+
+  - id: github_llama
+    label: "GitHub Models Llama 3.3 70B"
+    provider: github
+    model_id: "Llama-3.3-70B-Instruct"
+    base_url: "https://models.github.ai/inference"
+    api_key_env: "GITHUB_TOKEN"
+    supports_arabic: true
+    timeout_s: 5.0
+    cooldown_s: 30.0
+    enabled: true
+    priority: 10
+
+  - id: local_ollama
+    label: "Local Ollama (Future)"
+    provider: ollama
+    model_id: "qwen2.5-coder:3b"
+    base_url: "http://127.0.0.1:11434/v1"
+    api_key_env: ""
+    supports_arabic: true
+    timeout_s: 8.0
+    cooldown_s: 15.0
+    enabled: false
+    priority: 99

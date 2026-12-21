@@ -1,0 +1,167 @@
+branch_code,branch_name,status
+100,Kulud Pearl 2,active
+101,Kulud Tawar Mall,active
+102,Kulud Qatar Energy,active
+103,Kulud Vendome UG,active
+104,Kulud Vendome Mall LG,active
+105,Kulud UMM QAR (HUB),hub
+106,Kulud Decc (metro),closed
+107,Kulud Villagio,active
+108,Kulud Kinana,active
+109,Kulud Aba Al Heran,active
+110,Kulud Abu Nakhla,active
+111,Kulud Abu Sidra,active
+112,Kulud Al Farj (HUB),hub
+113,Kulud Al Furousiya (HUB),hub
+114,Kulud Al Kharaityat (HUB),hub
+115,Kulud Al Khor (HUB),hub
+116,Kulud Al Khor 3,closed
+117,Kulud Al Khor Mall,active
+118,Kulud Al Mashaf,active
+119,Kulud Al Sadd,active
+120,Kulud Al Shafi (HUB),hub
+122,Kulud Al Thumama,active
+123,Kulud Al Waab (HUB),hub
+124,Kulud Andalus (HUB),hub
+125,Kulud Aghzawa,closed
+126,Kulud Azizia,active
+127,Kulud Azizia 2,active
+128,Kulud Barwa City,active
+129,Kulud Bin Omran,active
+130,Kulud Bin Omran 2,active
+131,Kulud Bu Hamour Plaza,closed
+132,Kulud City Center,active
+133,Kulud Dar Al Salam,active
+134,Kulud Doha Festival City 1,active
+135,Kulud Doha Festival City 2,active
+136,Kulud Duhail (HUB),hub
+137,Kulud Ezdan Mall,closed
+138,Kulud Ezdan Oasis (HUB),hub
+139,Kulud Ezdan Tower (HUB),hub
+140,Kulud Family Medical,closed
+141,Kulud Gate Mall,active
+142,Kulud Gharrafa,active
+143,Kulud Gulf Mall,active
+146,Kulud Iconic,active
+147,Kulud Industrial 1,active
+148,Kulud Industrial 2,closed
+149,Kulud Industrial 3,active
+150,Kulud Katara,active
+151,Kulud Khalifa (HUB),hub
+152,Kulud Lagoona Mall,active
+153,Kulud Landmark 1,active
+154,Kulud Landmark 2,active
+155,Kulud Lusail Foxhills,active
+156,Kulud Magrabi Center,clinic
+157,Kulud Mall of Qatar,active
+158,Kulud Mansoura,closed
+159,Kulud Markhiya (HUB),hub
+161,Kulud Mesaimeer (HUB),hub
+162,Kulud Midmac (HUB),hub
+163,Kulud Mirqab Mall,active
+164,Kulud Musaither,active
+165,Kulud Murra,active
+166,Kulud Musheireb (metro),closed
+167,Kulud Musheireb Galleria,active
+168,Kulud My Health,active
+169,Kulud Najma (HUB),hub
+170,Kulud Old Airport (HUB),hub
+171,Kulud Qoba (metro),closed
+172,Kulud Pearl 1 (HUB),hub
+173,Kulud Planet Medical Center,closed
+174,Kulud Qatar Foundation,active
+175,Kulud QF Health Center,closed
+176,Kulud Qutaifiya (HUB),hub
+177,Kulud Rawdat Al Khail,active
+178,Kulud Rawdat Ekdeem,active
+179,Kulud Royal Medical,closed
+180,Kulud Saliya,active
+181,Kulud Salwa 2 (HUB),hub
+182,Kulud Salwa 1,active
+183,Kulud Sh haniya,active
+184,Kulud Souq Waqif,active
+185,Kulud Tahour,closed
+186,Kulud Umm Saneem,active
+187,Kulud Umm Salal 1,active
+188,Kulud Umm Saalai 2 (HUB),hub
+189,Kulud Umm Salal Ali,active
+190,Kulud Wajba,active
+191,Kulud Al Wakra 1 (HUB),hub
+192,Kulud Al Wakra 2,active
+193,Kulud Al Wakra 3,active
+194,Kulud Wholesale Market,active
+195,Kulud Woqood Al Rayyan,active
+196,Kulud Woqood Hilal,active
+197,Kulud Muntazah,active
+198,Kulud HIA 1,active
+199,Kulud Azizia 3,active
+200,Kulud Bu Fesseela,closed
+201,Kulud Umm Al Amad,active
+202,Kulud Nuaija,active
+203,Kulud Doha Port,active
+204,Kulud Boulevard Lusail,active
+205,Kulud Metro Al Matar,closed
+206,Kulud Metro HIA,closed
+207,Kulud Metro White Palace,closed
+208,Kulud Metro Hamad,closed
+209,Kulud Metro Wakra,closed
+210,Kulud Salwa Beach Resort,active
+211,Kulud Lusail Fan Zone,closed
+212,Kulud Bu Funtas Fan Zone,closed
+213,Kulud Al Fardan Hospital,clinic
+214,Kulud HIA 2,active
+215,Kulud Metro QNL,closed
+216,Kulud Qetaifan Island,closed
+217,KULUD RAMADA,active
+218,KULUD AL SHAFI 2,closed
+219,Kulud J22 Mall,active
+220,Kulud Store,na
+221,Kulud Meera Muaither,active
+222,Kulud West Walk,active
+223,Kulud Ezdan Wakra,active
+224,Kulud Lusail Al Meera Fox Hills,active
+225,Kulud Grand Plaza Mall,active
+226,Kulud Al Seleen,active
+227,Kulud Al Maseela,active
+228,Kulud Corporate Branch,na
+229,Kulud Al Janoub Square (HUB),hub
+230,Kulud West Walk Mall,active
+231,Kulud Test Environment,na
+232,Kulud Woqood Golf Course,closed
+233,Kulud Buj Al Mana,active
+234,Kulud Al Kheesa (HUB),hub
+235,Kulud AZGHAWA 2,active
+236,Kulud HAMC Aghzawa,clinic
+237,Kulud HAMC Rayyan,closed
+238,Kulud Mashaf Crossing,active
+239,Kulud Azizia 4,active
+240,Kulud Tornado Tower,active
+241,Kulud Kharaityat 2,active
+242,Kulud Branch (Spare Server),na
+243,Kulud Aghzawa 3 (HUB),hub
+244,Kulud Al Jazeera Petrol Station,active
+245,Kulud Doha Mall,active
+246,Kulud Al Ruwais,active
+247,Kulud Surgi Art,clinic
+248,Kulud Al Nasr Street,active
+249,Kulud Ain Khaild,active
+250,Kulud Central Market Petrol Station,active
+251,Kulud Al Kheesa Petrol Station,active
+252,Kulud Al Nayef Square (HUB),hub
+253,Kulud Royal Medical Lusail,clinic
+254,Westbay Medicare,clinic
+255,Kulud Mall 02,active
+256,Kulud Gewan Island,active
+257,Kulud Point 33,active
+258,Kulud Al Ebb,active
+259,Kulud Wellness Lab,clinic
+260,Kulud Wellkins (Clinic),clinic
+261,Kulud Al Baaya,active
+262,Kulud Mansoura Al Meera (HUB),hub
+263,Kulud Westbay 35 Tower,active
+264,Kulud Mirqab Mall 2 (HUB),hub
+265,Kulud Al Rayyan,active
+266,Kulud Madinat Khalifa North,active
+267,Kulud Training System,na
+268,KULUD AL FURUSIYA 2,active
+269,KULUD AZGHAWA 1,active

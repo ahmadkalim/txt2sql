@@ -1,0 +1,164 @@
+SCHEMA REVIEW - every column, my guess of what it means
+Database: BI_Data | Tables: dbo.BI_DSR_Analytics, dbo.BI_DSR_Session
+
+HOW TO USE THIS FILE
+Read each line. My guess is in the last column.
+If a guess is wrong, write the correct meaning next to it.
+Mark "?" where you are not sure. Send the file back.
+I will then correct schema/semantics.json, which is the text the model reads.
+
+Legend: NOT NULL / NULL is from your CREATE TABLE script.
+"=" means "I think this column holds".
+
+================================================================
+TABLE 1: dbo.BI_DSR_Analytics   (56 columns)
+What I think this table is: one row per invoice LINE (one item / one
+revenue account on one invoice). It holds sales, discount, payment
+split, branch, cashier, area manager and loyalty points.
+================================================================
+
+IDENTIFIERS AND DOCUMENT
+RowId          bigint  NOT NULL  = Surrogate primary key of this table. Made by IDENTITY. Not a business value.
+CompanyId      int     NOT NULL  = Company / legal entity that owns the row. Probably one value in your data.
+HId            bigint  NOT NULL  = POS invoice header id. The invoice header key in the source POS database.
+DocType        int     NOT NULL  = Document type code. GUESS: 1 = invoice/sale, 2 = return, 3 = void... BUT I DO NOT KNOW. PLEASE GIVE THE REAL LIST.
+InvoiceNo      varchar(33) NOT NULL = Invoice number as printed on the receipt. Same number can repeat on many lines.
+InvoiceDate    datetime2(3) NOT NULL = Exact date AND time of the invoice. Use for hour of day.
+BusinessDate   date    NOT NULL  = Trading day of the invoice. Use for day / week / month grouping. Can differ from InvoiceDate after midnight.
+
+SHIFT AND SESSION
+ShiftStDate    datetime2(3) NULL = Start time of the shift that made the invoice.
+ShiftEndDate   datetime2(3) NULL = End time of that shift.
+EntryDate      datetime2(3) NULL = Time the row was entered (keyed) in the POS. Usually same as InvoiceDate.
+PosSessId      bigint  NULL      = POS session id. Joins to BI_DSR_Session.Id.
+ShiftId        int     NULL      = Shift id. Joins to BI_DSR_Session.Shift_Id.
+
+CUSTOMER
+MemberCode     nvarchar(50) NULL = Loyalty member code of the customer. NULL = not a member / walk-in.
+(There is no customer name, phone or address column anywhere.)
+
+REVENUE ACCOUNT (the "item" of the line)
+AccountId      int     NOT NULL  = Id of the revenue account / service of the line.
+AccountCode    nvarchar(50) NULL = Code of that revenue account.
+AccountName    nvarchar(200) NULL = Name of that revenue account (for example a service or revenue head).
+                                  IMPORTANT: this is NOT a product or stock item. It is an accounting revenue account.
+
+CASHIER (who made the sale)
+UserId         int     NULL      = Cashier user id.
+UserCode       nvarchar(30) NULL = Cashier login code.
+UserName       nvarchar(200) NULL = Cashier name.
+
+BRANCH
+BranchId       int     NOT NULL  = Branch id.
+BranchCode     nvarchar(50) NULL = Branch code.
+BranchName     nvarchar(200) NULL = Branch name.
+BranchType     nvarchar(50) NULL = Type of branch as text (for example retail, clinic, kiosk?). PLEASE CONFIRM THE VALUES.
+
+AREA MANAGER
+AMCode         nvarchar(50) NULL = Area manager code of the branch.
+AMName         nvarchar(200) NULL = Area manager name of the branch.
+
+MONEY ON THE LINE
+Gross          decimal(19,4) NOT NULL = Amount of the line BEFORE discount.
+Disc           decimal(19,4) NOT NULL = Discount amount given on the line.
+Net            decimal(19,4) NOT NULL = Amount of the line AFTER discount. I use this stored value and do not recompute Gross - Disc.
+CashPaid       decimal(19,4) NOT NULL = Part of the line paid in cash.
+CardPaid       decimal(19,4) NOT NULL = Part paid by card.
+InsrPaid       decimal(19,4) NOT NULL = Part paid by insurance company.
+NujoomPaid     decimal(19,4) NOT NULL = Part paid with Nujoom points/program.
+LoyaltyPaid    decimal(19,4) NOT NULL = Part paid with loyalty points.
+CreditPaid     decimal(19,4) NOT NULL = Part paid on customer credit (account).
+CouponPaid     decimal(19,4) NOT NULL = Part paid with a coupon.
+PayLater       decimal(19,4) NOT NULL = Part marked "pay later".
+Wallet         decimal(19,4) NOT NULL = Part paid from a wallet balance.
+OtherPaid3     decimal(19,4) NOT NULL = Another payment method, number 3. PLEASE SAY WHAT IT IS.
+OtherPaid4     decimal(19,4) NOT NULL = Another payment method, number 4. PLEASE SAY WHAT IT IS.
+RoundOff       decimal(19,4) NOT NULL = Rounding adjustment added to the total.
+TotAmtPaid     decimal(19,4) NOT NULL = Total amount paid on the line. I think CashPaid + CardPaid + ... + RoundOff. PLEASE CONFIRM.
+
+PAYMENT / REFERENCE NUMBERS (text only, not money)
+InsrNo         nvarchar(50) NULL = Insurance document / approval number.
+CoupNo         nvarchar(50) NULL = Coupon number used.
+NujoomNo       nvarchar(50) NULL = Nujoom transaction number.
+RefNo          nvarchar(100) NULL = Reference number of the payment or invoice.
+RefNo2         nvarchar(100) NULL = Second reference number. PLEASE SAY WHAT IT IS.
+PayLaterRefNo  nvarchar(50) NULL = Reference number of the pay-later payment.
+PayLaterOrderId nvarchar(50) NULL = Order id from the pay-later provider.
+
+LOYALTY POINTS
+PointsRedeemed decimal(19,4) NOT NULL = Loyalty points the customer used on this line.
+PointsGained   decimal(19,4) NOT NULL = Loyalty points the customer earned on this line.
+
+EXTRA
+ChannelType    nvarchar(30) NULL = Sales channel as text (for example POS, online, delivery?). PLEASE CONFIRM THE VALUES.
+InvRefNo       nvarchar(1000) NULL = Long reference text of the invoice.
+MetadataJson   nvarchar(max) NULL = Extra POS data stored as JSON. I do not query it.
+LoadBatchId    bigint  NULL      = Id of the load job that inserted this row.
+LoadedOn       datetime2(3) NOT NULL = Time this row was loaded into BI_DSR_Analytics.
+IsDeleted      bit     NOT NULL  = 1 = row deleted in the source. I always add IsDeleted = 0 to queries.
+
+================================================================
+TABLE 2: dbo.BI_DSR_Session   (33 columns)
+What I think this table is: one row per cashier shift SESSION (drawer
+open to drawer close). It holds cash/card/other TOTALS for the whole
+session, plus opening balance. Not line level.
+================================================================
+
+Id             int     NOT NULL  = Session id, primary key. Joins from BI_DSR_Analytics.PosSessId.
+Shift_Id       int     NOT NULL  = Shift id of this session.
+Super_Id       int     NULL      = Supervisor user id of the session.
+U_Id           int     NOT NULL  = Cashier user id of the session. Probably same as Analytics.UserId.
+Branch_Id      int     NOT NULL  = Branch id. Joins to Analytics.BranchId.
+Cnt_Id         int     NOT NULL  = Counter / till / register id.
+dt_Start       datetime NOT NULL = Session start time.
+dt_End         datetime NULL     = Session end time. NULL while the session is still open.
+Ses_Status     bit     NULL      = Session status flag. PLEASE SAY WHAT 1 AND 0 MEAN (open/closed?).
+OpnBal         float   NOT NULL  = Opening cash balance in the drawer.
+Mac_Id         nvarchar(30) NULL = Machine / PC id of the POS.
+db_Name        nvarchar(20) NULL = Name of the source POS database.
+
+SESSION PAYMENT TOTALS (whole session, not per line)
+CashD          float   NULL      = Cash total of the session.
+CardD          float   NULL      = Card total of the session.
+CouponD        float   NULL      = Coupon total of the session.
+InsrD          float   NULL      = Insurance total of the session.
+CustD          float   NULL      = Customer account / credit total of the session.
+LoyaltyD       float   NULL      = Loyalty total of the session.
+NujoomD        float   NULL      = Nujoom total of the session.
+OthD           float   NULL      = "Other" total 1 of the session.
+Oth2D          float   NULL      = "Other" total 2 of the session.
+Oth3D          float   NULL      = "Other" total 3 of the session.
+Oth4D          float   NULL      = "Other" total 4 of the session.
+Oth5D          float   NULL      = "Other" total 5 of the session.
+
+EXTRA LABELS (text names of the "other" methods)
+Oth1           varchar(30) NULL = Text label for an extra payment method. WHICH ONE MAPS TO OthD? PLEASE SAY.
+Oth2           varchar(30) NULL = Text label for an extra payment method. WHICH ONE MAPS TO Oth2D?
+Oth3           varchar(30) NULL = Text label for an extra payment method. WHICH ONE MAPS TO Oth3D?
+Oth4           varchar(30) NULL = Text label for an extra payment method. WHICH ONE MAPS TO Oth4D?
+Oth5           varchar(30) NULL = Text label for an extra payment method. WHICH ONE MAPS TO Oth5D?
+
+SOURCE / SYNC
+HdrId          bigint  NOT NULL  = POS header id (source header of the session). PLEASE CONFIRM.
+SynchId        int     NOT NULL  = Sync id from the source system.
+Post         tinyint NOT NULL  = Posting flag. PLEASE SAY WHAT 0 / 1 / 2 MEAN.
+RowId          bigint  NOT NULL  = Row id from the source. Note: this table's PRIMARY KEY is Id, not RowId.
+
+================================================================
+THINGS I STILL NEED FROM YOU (answer these and accuracy will jump)
+================================================================
+1. DocType: list every value and what it means (sale, return, void, ...).
+   This decides how I filter sales vs returns.
+2. Returns: is a return row stored with a NEGATIVE Net, or positive Net
+   with a DocType flag? This decides how "net sales" is computed.
+3. First and last BusinessDate in the table. Needed for "last 30 days"
+   and similar questions, so I anchor on the real data range.
+4. Ses_Status: what does 1 mean, what does 0 mean?
+5. Post: what do the values mean?
+6. Oth1..Oth5: which label belongs to OthD, Oth2D, Oth3D, Oth4D, Oth5D?
+7. OtherPaid3 and OtherPaid4: which payment methods are these?
+8. ChannelType: list the values.
+9. BranchType: list the values.
+10. TotAmtPaid: is it the sum of all paid columns plus RoundOff?
+11. Do the two tables really join only on PosSessId = Id? Is there any
+    other key (HId / HdrId) that links an invoice to a session?

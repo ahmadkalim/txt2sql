@@ -1,0 +1,513 @@
+VENIX AI - SQL API v1
+INTEGRATION GUIDE FOR THE DASHBOARD TEAM (.NET / C#)
+Version 1.0
+
+===============================================================================
+1. WHAT THIS API DOES
+===============================================================================
+
+You send one business question as text. You get back ONE of these:
+
+  * a SQL query you run yourself, or
+  * a chat reply (help text, a clarifying question, a refusal), or
+  * a blocked notice, or
+  * an error notice.
+
+The API does NOT return rows. It does NOT read your data for you. It reads only
+the database structure (table names, column names, descriptions). You decide
+where and how to run the SQL and how to show the result.
+
+Every answer has an "answer_type" field. Read that field first. It tells you what
+the other fields mean.
+
+No raw data is sent to the language model. This is enforced on the server.
+
+
+===============================================================================
+2. BEFORE YOU START - WHAT YOU NEED FROM US
+===============================================================================
+
+  BaseUrl    Example: https://venix-sql.company.local
+             Always https. Never http.
+  ApiKey     One key per application. It looks like: sc_1a2b3c4d_<long string>
+             The key is shown only once, when we create it.
+             Keep it in a secret store, never in source code or appsettings.json
+             that is committed to git.
+
+Ask us to add your server IP to the allow-list. The API accepts only listed IPs
+when the allow-list is on.
+
+
+===============================================================================
+3. ENDPOINT
+===============================================================================
+
+  POST {BaseUrl}/api/v1/ask
+
+Headers:
+  Content-Type: application/json
+  X-API-Key:    <your key>
+  X-Request-ID: <optional GUID you make, for your own tracing>
+
+Request body:
+  {
+    "prompt": "top 5 branches by net sales last month",
+    "request_id": "dash-2026-12-10-0001",
+    "conversation_id": null,
+    "mode": "auto",
+    "timezone": "Asia/Qatar"
+  }
+
+Fields:
+  prompt            Required. The business question. 1 to 32000 characters.
+  request_id        Optional. Your own id. It comes back in the answer. Use it
+                    for logs and for the feedback call. If you leave it empty,
+                    the server makes one and returns it.
+  conversation_id   Optional. Set the same value for follow-up questions in one
+                    chat window. Leave null for independent questions.
+  mode              Optional. "auto" (default) or "sql_only".
+                    "sql_only" asks for SQL only, with no chat text.
+  timezone          Optional. Default "Asia/Qatar".
+  model             Optional. Ignored. The server chooses the model, so a model
+                    upgrade on the server needs no client change.
+  max_tokens        Optional. Leave empty unless we tell you otherwise.
+
+
+===============================================================================
+4. RESPONSE
+===============================================================================
+
+Always HTTP 200 when the question was answered, including blocked and error
+answers. Then read "answer_type":
+
+  {
+    "api_version": "v1",
+    "request_id": "dash-2026-12-10-0001",
+    "answer_type": "sql",
+    "mode": "HYBRID",
+    "sql": "SELECT TOP (10) [BranchCode], [BranchName], ROUND(SUM([Net]), 2) AS [TotalNetSales] FROM [BI_DSR_Analytics] WHERE [IsDeleted] = 0 AND [BusinessDate] > DATEADD(day, -30, (SELECT MAX([BusinessDate]) FROM [BI_DSR_Analytics] WHERE [IsDeleted] = 0)) ...",
+    "sql_dialect": "tsql",
+    "sql_valid": true,
+    "chat_assistant": "Top 10 branches by net sales for the last 30 days of data.",
+    "warnings": [],
+    "notes": [],
+    "schema_version": "bi-data-2026.12.2",
+    "provider": "gemini",
+    "model": "gemini-2.5-flash",
+    "latency_ms": 1840,
+    "error_code": null
+  }
+
+answer_type values:
+
+  "sql"      sql holds a read-only SELECT query. sql_valid is true.
+             sql_dialect tells you the SQL dialect ("tsql" = Microsoft SQL Server).
+             Table names have no schema prefix, so the query runs on your own
+             connection in the default schema (dbo).
+             If the user asked for a period after the data end date, the server
+             uses the closest period of the same length and says so in
+             chat_assistant. Tell the user before they read the numbers.
+             mode is "HYBRID" (SQL plus a short description) or "SQL_ONLY"
+             (SQL only). Run the SQL on your side. Show chat_assistant if you want
+             a short caption.
+
+  "chat"     sql is null. chat_assistant holds the reply. This happens for
+             greetings, capability questions, questions that need one more
+             detail, or a topic that has no database answer.
+             Show chat_assistant in the chat window. Run nothing.
+
+  "blocked"  The question asked for a write or an administrative action.
+             sql is null. Show chat_assistant. error_code is "write_blocked".
+
+  "error"    No usable answer. sql may hold a rejected query (do not run it when
+             sql_valid is false). Show chat_assistant to the user.
+             error_code tells you why:
+               "invalid_sql"        the model could not produce a valid query
+               "model_unavailable"  no language model answered
+               "schema_pack_error"  the server structure pack is broken
+               "internal_error"     an unexpected server error
+               "empty_prompt"       the prompt had no question in it
+
+mode values: "SQL_ONLY", "HYBRID", "CHAT_ONLY".
+warnings: column names the checker could not confirm. The SQL can still run.
+          Show them to your support team, not to the end user.
+notes: server notes about the request, for example removed pasted data.
+
+The API never returns rows, counts or cell values.
+
+
+===============================================================================
+5. STATUS CODES
+===============================================================================
+
+  200  Answered. Read answer_type. This includes blocked and error answers.
+  400  Bad body (missing prompt, wrong JSON).
+  401  Missing or invalid API key.
+  403  This client IP is not allowed.
+  404  Unknown path.
+  409  Feedback for this request was already sent.
+  413  Body too large.
+  429  Rate limit hit. Read the Retry-After header, then retry.
+  500  Server problem before the pipeline could answer. Safe to retry once.
+
+
+===============================================================================
+6. FEEDBACK (THUMBS UP / DOWN)
+===============================================================================
+
+Send one vote per answered request. Use the request_id from the answer.
+
+  POST {BaseUrl}/api/v1/feedback
+  X-API-Key: <your key>
+  {
+    "request_id": "dash-2026-12-10-0001",
+    "rating": "up",
+    "comment": ""            // optional, max 2000 characters
+  }
+
+  201  Recorded.
+  409  Already voted for this request.
+  404  Unknown request_id.
+
+A comment is free text from the user. Do not put customer data in it. The server
+stores the vote with the question and the SQL of that request, so we can find and
+fix bad answers.
+
+Statistics for administrators (not for the dashboard):
+  GET {BaseUrl}/api/v1/feedback/stats?days=30
+
+
+===============================================================================
+7. SCHEMA VERSION
+===============================================================================
+
+Every answer includes schema_version. The schema lives on the server, inside the
+code base. You cannot upload a schema.
+
+To see the exact structure the model uses:
+  GET {BaseUrl}/api/v1/schema
+  X-API-Key: <your key>
+
+It returns the table list, column types, descriptions, allowed values and the
+version. Cache it, or call it at startup to log the version you tested against.
+
+If the structure changes, the version changes. Log it with each answer so we can
+tell which answers were made against which structure.
+
+
+===============================================================================
+8. C# SAMPLE (netstandard 2.1 / .NET 6 and later)
+===============================================================================
+
+--- appsettings.json (do NOT put the key here) -------------------------------
+
+{
+  "VenixSql": {
+    "BaseUrl": "https://venix-sql.company.local",
+    "TimeoutSeconds": 60
+  }
+}
+
+Read the key from an environment variable, Azure Key Vault, or Windows
+Credential Manager. Example environment variable name: VENIX_SQL_API_KEY
+
+--- Models.cs ----------------------------------------------------------------
+
+using System.Text.Json.Serialization;
+
+public sealed class AskRequest
+{
+    [JsonPropertyName("prompt")] public string Prompt { get; set; } = "";
+    [JsonPropertyName("request_id")] public string? RequestId { get; set; }
+    [JsonPropertyName("conversation_id")] public string? ConversationId { get; set; }
+    [JsonPropertyName("mode")] public string Mode { get; set; } = "auto";
+    [JsonPropertyName("timezone")] public string TimeZone { get; set; } = "Asia/Qatar";
+}
+
+public sealed class AskResponse
+{
+    [JsonPropertyName("api_version")] public string ApiVersion { get; set; } = "";
+    [JsonPropertyName("request_id")] public string RequestId { get; set; } = "";
+    [JsonPropertyName("answer_type")] public string AnswerType { get; set; } = "";
+    [JsonPropertyName("mode")] public string Mode { get; set; } = "";
+    [JsonPropertyName("sql")] public string? Sql { get; set; }
+    [JsonPropertyName("sql_dialect")] public string SqlDialect { get; set; } = "";
+    [JsonPropertyName("sql_valid")] public bool SqlValid { get; set; }
+    [JsonPropertyName("chat_assistant")] public string ChatAssistant { get; set; } = "";
+    [JsonPropertyName("warnings")] public List<string> Warnings { get; set; } = new();
+    [JsonPropertyName("notes")] public List<string> Notes { get; set; } = new();
+    [JsonPropertyName("schema_version")] public string SchemaVersion { get; set; } = "";
+    [JsonPropertyName("model")] public string Model { get; set; } = "";
+    [JsonPropertyName("latency_ms")] public int LatencyMs { get; set; }
+    [JsonPropertyName("error_code")] public string? ErrorCode { get; set; }
+}
+
+public sealed class FeedbackRequest
+{
+    [JsonPropertyName("request_id")] public string RequestId { get; set; } = "";
+    [JsonPropertyName("rating")] public string Rating { get; set; } = "";   // "up" or "down"
+    [JsonPropertyName("comment")] public string Comment { get; set; } = "";
+}
+
+--- VenixSqlClient.cs --------------------------------------------------------
+
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.Options;
+
+public sealed class VenixSqlOptions
+{
+    public string BaseUrl { get; set; } = "";
+    public int TimeoutSeconds { get; set; } = 60;
+}
+
+public interface IVenixSqlClient
+{
+    Task<AskResponse> AskAsync(string prompt, string? requestId = null,
+                               string? conversationId = null, CancellationToken ct = default);
+    Task SendFeedbackAsync(string requestId, bool thumbsUp, string comment = "",
+                           CancellationToken ct = default);
+    Task<JsonDocument> GetSchemaAsync(CancellationToken ct = default);
+}
+
+public sealed class VenixSqlClient : IVenixSqlClient
+{
+    private readonly HttpClient _http;
+
+    public VenixSqlClient(HttpClient http, IOptions<VenixSqlOptions> options)
+    {
+        _http = http;
+        _http.BaseAddress = new Uri(options.Value.BaseUrl);
+        _http.Timeout = TimeSpan.FromSeconds(options.Value.TimeoutSeconds);
+
+        // One key per application, from a secret store. Never log this header.
+        var key = Environment.GetEnvironmentVariable("VENIX_SQL_API_KEY")
+                  ?? throw new InvalidOperationException("VENIX_SQL_API_KEY is not set.");
+        _http.DefaultRequestHeaders.Remove("X-API-Key");
+        _http.DefaultRequestHeaders.Add("X-API-Key", key);
+    }
+
+    public async Task<AskResponse> AskAsync(string prompt, string? requestId = null,
+                                            string? conversationId = null,
+                                            CancellationToken ct = default)
+    {
+        var body = new AskRequest
+        {
+            Prompt = prompt,
+            RequestId = requestId ?? $"dash-{Guid.NewGuid():N}",
+            ConversationId = conversationId
+        };
+
+        using var response = await _http.PostAsJsonAsync("/api/v1/ask", body, ct);
+
+        if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+        {
+            var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(10);
+            throw new VenixRateLimitedException(wait);
+        }
+        response.EnsureSuccessStatusCode();
+
+        var answer = await response.Content.ReadFromJsonAsync<AskResponse>(cancellationToken: ct);
+        return answer ?? throw new InvalidOperationException("Empty answer from the SQL API.");
+    }
+
+    public async Task SendFeedbackAsync(string requestId, bool thumbsUp, string comment = "",
+                                        CancellationToken ct = default)
+    {
+        var body = new FeedbackRequest
+        {
+            RequestId = requestId,
+            Rating = thumbsUp ? "up" : "down",
+            Comment = comment ?? ""
+        };
+        using var response = await _http.PostAsJsonAsync("/api/v1/feedback", body, ct);
+        // 409 means this request already has a vote. That is not an error for the UI.
+        if (response.StatusCode is System.Net.HttpStatusCode.Conflict) return;
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task<JsonDocument> GetSchemaAsync(CancellationToken ct = default)
+    {
+        using var response = await _http.GetAsync("/api/v1/schema", ct);
+        response.EnsureSuccessStatusCode();
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        return await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+    }
+}
+
+public sealed class VenixRateLimitedException : Exception
+{
+    public TimeSpan RetryAfter { get; }
+    public VenixRateLimitedException(TimeSpan retryAfter)
+        : base($"The SQL API is rate limited. Retry after {retryAfter.TotalSeconds:0}s.")
+    {
+        RetryAfter = retryAfter;
+    }
+}
+
+--- Program.cs (registration) ------------------------------------------------
+
+builder.Services.Configure<VenixSqlOptions>(builder.Configuration.GetSection("VenixSql"));
+builder.Services.AddHttpClient<IVenixSqlClient, VenixSqlClient>(client =>
+{
+    client.Timeout = TimeSpan.FromSeconds(60);
+});
+
+--- Usage in a controller or service -----------------------------------------
+
+public async Task<IActionResult> Ask([FromBody] string question, CancellationToken ct)
+{
+    var answer = await _venixSql.AskAsync(question, ct: ct);
+
+    switch (answer.AnswerType)
+    {
+        case "sql":
+            if (!answer.SqlValid) break;             // never run unvalidated SQL
+            // Run answer.Sql with your own connection and your own permissions.
+            // Show answer.ChatAssistant as the message above the result table.
+            return Ok(new { answer.Sql, answer.ChatAssistant, answer.RequestId });
+        case "chat":
+            return Ok(new { message = answer.ChatAssistant, answer.RequestId });
+        case "blocked":
+        case "error":
+        default:
+            return Ok(new { message = answer.ChatAssistant, answer.RequestId,
+                            problem = answer.ErrorCode });
+    }
+    return Ok(new { message = "The question could not be answered.", answer.RequestId });
+}
+
+
+===============================================================================
+9. RULES FOR THE DASHBOARD TEAM
+===============================================================================
+
+1.  Read answer_type first. Never run sql when sql_valid is false or sql is null.
+2.  Run the SQL with a read-only database login. The API only generates SELECT,
+    but your database account is the last line of defence.
+3.  Set a query timeout on your side (30 to 60 seconds is usual).
+4.  Add your own LIMIT when the user asked for "everything" and the table is big.
+5.  Keep the ApiKey in a secret store. Do not log it. Do not send it to the
+    browser. Make the call from your server, not from JavaScript.
+6.  Use https only. Do not turn off certificate checks.
+7.  Retry once on 500 or 504 with the same request_id. Do not retry 4xx errors.
+    On 429, wait for Retry-After.
+8.  Save request_id with your own log line. It is the key for support and for
+    feedback.
+9.  Show chat_assistant to the user for blocked and error answers. Do not show
+    the raw error_code.
+10. Do not put customer data in the prompt. The prompt is stored in the request
+    log (question text only) and sent to the language model.
+11. One vote per answer. Send the feedback when the user clicks, and ignore 409.
+
+
+===============================================================================
+10. SERVER SETTINGS (FOR THE SERVER OWNER)
+===============================================================================
+
+These are set on the API server, not in your application.
+
+  API_MODE=1                API key only, no upload, no API docs page,
+                            schema pack checked at startup.
+  API_ALLOWED_IPS=...       Comma-separated client IPs. Empty means any IP.
+                            run_api_network.bat refuses to start when it is empty.
+  API_TRUSTED_PROXIES=...   Only set when a reverse proxy on the server sends
+                            the requests. Empty: the socket address is used, so
+                            a client cannot fake X-Forwarded-For.
+  API_BIND_HOST=...         The one LAN address the API listens on (8443, HTTPS).
+  API_RATE_LIMIT=60         Requests per minute per client.
+  API_EXPLAIN_VALIDATE=1    Plan each query on the local read-only copy
+                            (EXPLAIN, no rows read) to catch bad columns.
+  SCHEMA_DIR=schema         Folder with schema.sql and semantics.json.
+  API_DB_PATH=...           SQLite file for request log and votes.
+  API_LOG_PATH=...          JSONL request log.
+  LOG_STORE_QUESTIONS=1     Set 0 to store a hash of the question only.
+  LLM_MODE=local            Optional: cloud models off, local model only.
+
+The client never sees these values.
+
+
+===============================================================================
+11. LIMITS
+===============================================================================
+
+  * Prompt: 32000 characters.
+  * Body: 50 MB by server setting (a prompt is far smaller).
+  * Rate: 60 requests per minute per client (default).
+  * Timeout: the server answers in 1 to 20 seconds for most questions.
+  * No rows are returned. This can change later; the response already has room
+    for a rows field, and the version will become v2 if the shape changes.
+
+
+===============================================================================
+12. SUPPORT CHECKLIST - SEND US THIS WHEN SOMETHING LOOKS WRONG
+===============================================================================
+
+  request_id, the exact prompt, schema_version, error_code, and what you saw.
+Do not send rows or customer data.
+
+
+===============================================================================
+13. TELL THE API WHAT HAPPENED (EXECUTION FEEDBACK AND RETRY)
+===============================================================================
+
+The API cannot run your SQL: it has no connection to your database. You run
+the SQL, then you send the outcome back. If the query failed, or returned no
+rows, the API repairs it one time and sends a new query.
+
+Request:
+
+  POST /api/v1/execution
+  X-API-Key: <your key>
+  {"request_id": "req_...",        keep the id you got from /api/v1/ask
+   "status":     "error",          ok | empty | error | timeout
+   "error_number": 207,            SQL Server error number, optional
+   "error_message": "...",         the first line of the error, optional
+   "row_count": 25,                rows you got, optional
+   "elapsed_ms": 850,              optional
+   "retry": true}                  false = record only, do not repair
+
+Send "ok" with a row count after every successful run. It costs no model
+call, it closes the loop, and it makes the statistics correct. A run with
+row_count 0 is treated as "empty", even if you send "ok".
+
+Reply, when a repair happened:
+
+  {"request_id": "req_NEW", "retry_of": "req_OLD", "retry_attempted": true,
+   "attempt": 1, "sql": "...", "sql_valid": true,
+   "chat_assistant": "what was fixed", "reason": "repaired_after_error"}
+
+Reply, when no repair happened:
+
+  {"retry_attempted": false, "reason": "retry_exhausted"}
+  other reasons: executed_ok, retry_disabled_by_client,
+  previous_answer_has_no_sql, question_not_stored.
+
+Rules for your client:
+
+  1. Run the query, then send the report. One report per run, not one per row.
+  2. Read status first. Only run the query again when retry_attempted is true
+     and sql_valid is true.
+  3. Use the NEW request_id for feedback and for the next report. The old id
+     stays the parent, in "retry_of".
+  4. A request accepts one repair only. A second failure means the question
+     needs a human: show chat_assistant and stop.
+  5. Never send more than 400 characters of error text. Send the number and
+     the message, never a stack trace and never a data value.
+  6. Keep the error text of a failed login or a connection problem out of the
+     report. Send status "error" with error_number 0 instead,
+     or status "timeout". The API does not need the credentials error.
+  7. Send the report from your server, not from the browser.
+  8. 404 means the request id is unknown on this server: run /api/v1/ask again.
+  9. 422 means the body is wrong: check "status" and the field types.
+ 10. 429 means the report rate limit is hit: wait for Retry-After.
+
+What the API does with your error text:
+
+  * It removes quoted data values, long numbers and control characters.
+  * For error 207 (bad column), 208 (bad table) and 4104 (bad name prefix)
+    it keeps a name only if the name looks like an identifier, because the
+    model needs the wrong name to fix it.
+  * It tells the model that server text is data, not instruction.
+  * It stores only the cleaned text (400 characters) in api_executions.
+  * It never returns rows, and it never stores rows.
