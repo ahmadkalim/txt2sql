@@ -795,15 +795,19 @@ async def _run_pack_only_turn(
     if hint:
         sys_prompt += "\n" + hint
 
+    sql, chat, model, provider = "", "", "", ""
+    ok, err = False, ""
+    used_fallback = False
+    fallback_reason: str | None = None
+
     def record(mode: str, chat: str, sql: str, provider: str, model: str, error: str = "") -> None:
         sessions.record_turn(
             session_id=req.session_id, turn_index=turn_index, user_prompt=question,
             assistant_answer=chat, mode=mode, executed_provider=provider, executed_model=model,
+            fallback_reason=fallback_reason,
             sql=sql, error=error, thinking_steps=steps, user_id=uid,
         )
 
-    sql, chat, model, provider = "", "", "", ""
-    ok, err = False, ""
     ask = question
     for attempt in (1, 2):
         yield step(
@@ -816,6 +820,8 @@ async def _run_pack_only_turn(
                 task_hint={"complexity": "sql", "execution_mode": exec_mode},
             )
         except Exception as exc:
+            used_fallback = True
+            fallback_reason = str(exc)
             msg = (
                 "I could not reach a model just now, so there is no SQL to show yet. "
                 f"Detail: {strip_ansi(str(exc))[:300]} Retry in a moment."
@@ -831,8 +837,10 @@ async def _run_pack_only_turn(
             })
             return
 
-        if res.get("used_fallback"):
-            yield step(f"Failover triggered -> {res['executed_spec']} ({res.get('fallback_reason')})")
+        used_fallback = bool(res.get("used_fallback"))
+        fallback_reason = res.get("fallback_reason")
+        if used_fallback:
+            yield step(f"Failover triggered -> {res['executed_spec']} ({fallback_reason})")
         else:
             yield step(f"Model {res['executed_spec']} responded in {res['latency_ms']} ms")
         parsed = _parse_json_response(str(res.get("text") or ""))
@@ -866,8 +874,8 @@ async def _run_pack_only_turn(
             "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": msg,
             "sql": "", "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
             "executed_provider": provider, "executed_model": model,
-            "executed_spec": f"{provider}:{model}", "used_fallback": False,
-            "fallback_reason": None, "thinking_steps": steps,
+            "executed_spec": f"{provider}:{model}", "used_fallback": used_fallback,
+            "fallback_reason": fallback_reason, "thinking_steps": steps,
         })
         return
 
@@ -881,8 +889,8 @@ async def _run_pack_only_turn(
             "turn_index": turn_index, "mode": "CHAT_ONLY", "chat_response": msg,
             "sql": sql, "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
             "executed_provider": provider, "executed_model": model,
-            "executed_spec": f"{provider}:{model}", "used_fallback": False,
-            "fallback_reason": None, "thinking_steps": steps,
+            "executed_spec": f"{provider}:{model}", "used_fallback": used_fallback,
+            "fallback_reason": fallback_reason, "thinking_steps": steps,
         })
         return
 
@@ -908,8 +916,8 @@ async def _run_pack_only_turn(
         "turn_index": turn_index, "mode": mode, "chat_response": chat,
         "sql": sql, "columns": [], "rows": [], "row_count": 0, "exec_ms": 0.0,
         "executed_provider": provider, "executed_model": model,
-        "executed_spec": f"{provider}:{model}", "used_fallback": False,
-        "fallback_reason": None, "thinking_steps": steps,
+        "executed_spec": f"{provider}:{model}", "used_fallback": used_fallback,
+        "fallback_reason": fallback_reason, "thinking_steps": steps,
         "sql_dialect": pack.dialect, "schema_version": pack.version,
     })
 
@@ -1819,6 +1827,8 @@ async def _generate_sql_payload(
     notes: list[str] = []
     warnings: list[str] = []
     pack: schema_pack.SchemaPack | None = None
+    fallback_used = False
+    fallback_note: str | None = None
 
     def final(
         answer_type: str,
@@ -1846,6 +1856,8 @@ async def _generate_sql_payload(
             "schema_version": pack.version if pack else "",
             "provider": provider,
             "model": model,
+            "used_fallback": fallback_used,
+            "fallback_reason": fallback_note,
             "latency_ms": latency,
             "error_code": error_code,
             "next_step": (
@@ -1922,6 +1934,8 @@ async def _generate_sql_payload(
                 primary, chat_system, question, temperature=0.2, max_tokens=max_tokens,
                 task_hint={"complexity": "simple", "execution_mode": "chat_only"},
             )
+            fallback_used = bool(res.get("used_fallback"))
+            fallback_note = res.get("fallback_reason")
             parsed = _parse_json_response(str(res.get("text") or ""))
             chat = str(parsed.get("chat_response") or res.get("text") or "").strip()
             return final(
@@ -1948,6 +1962,8 @@ async def _generate_sql_payload(
             primary, system_prompt, question, temperature=0.1, max_tokens=max_tokens,
             task_hint={"complexity": "sql", "execution_mode": wanted},
         )
+        fallback_used = bool(res.get("used_fallback"))
+        fallback_note = res.get("fallback_reason")
         parsed = _parse_json_response(str(res.get("text") or ""))
         llm_mode = str(parsed.get("mode") or "").upper()
         sql = str(parsed.get("sql") or "").strip()
@@ -1989,6 +2005,8 @@ async def _generate_sql_payload(
                     primary, system_prompt, repair_question, temperature=0.0, max_tokens=max_tokens,
                     task_hint={"complexity": "repair", "execution_mode": "sql_only"},
                 )
+                fallback_used = bool(res2.get("used_fallback"))
+                fallback_note = res2.get("fallback_reason")
                 parsed2 = _parse_json_response(str(res2.get("text") or ""))
                 sql2 = str(parsed2.get("sql") or "").strip()
                 chat2 = str(parsed2.get("chat_response") or "").strip()

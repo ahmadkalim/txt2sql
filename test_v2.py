@@ -92,6 +92,75 @@ class TestV2(unittest.TestCase):
             self.assertEqual(calls[0], "gemini:gemini-2.5-flash")
         asyncio.run(_run())
 
+    def test_attempt_timeout_sets_cooldown_and_fails_over(self) -> None:
+        async def _run():
+            _COOLDOWN_UNTIL.clear()
+            calls = []
+
+            async def fake_single(spec, sys_p, usr_p, **kw):
+                calls.append(spec)
+                if spec.startswith("gemini:"):
+                    await asyncio.sleep(1.0)
+                return '{"mode":"CHAT_ONLY","chat_response":"ok from groq","sql":""}', ""
+
+            try:
+                with (
+                    patch("providers._call_single", side_effect=fake_single),
+                    patch("providers.ATTEMPT_TIMEOUT_SECONDS", 0.1),
+                ):
+                    res = await generate_with_failover("gemini:gemini-2.5-flash", "sys", "hi")
+                    self.assertEqual(res["executed_provider"], "groq")
+                    self.assertIn("timeout", res["fallback_reason"].lower())
+                    self.assertIn("gemini:gemini-2.5-flash", _COOLDOWN_UNTIL)
+                    res2 = await generate_with_failover("gemini:gemini-2.5-flash", "sys", "hi")
+                    self.assertEqual(res2["executed_provider"], "groq")
+                    self.assertEqual(calls.count("gemini:gemini-2.5-flash"), 1)
+            finally:
+                _COOLDOWN_UNTIL.clear()
+
+        asyncio.run(_run())
+
+    def test_openrouter_timeout_rechecks_higher_priority_cloud(self) -> None:
+        import time
+
+        async def _run():
+            _COOLDOWN_UNTIL.clear()
+            calls = []
+            state = {"gemini_back": False}
+
+            async def fake_single(spec, sys_p, usr_p, **kw):
+                calls.append(spec)
+                if spec.startswith("gemini:"):
+                    if state["gemini_back"]:
+                        return '{"mode":"CHAT_ONLY","chat_response":"gemini back","sql":""}', ""
+                    raise RuntimeError("This model is currently experiencing high demand.")
+                if spec.startswith("groq:"):
+                    return '{"mode":"CHAT_ONLY","chat_response":"groq ok","sql":""}', ""
+                if spec.startswith("openrouter:"):
+                    await asyncio.sleep(1.0)
+                return "", ""
+
+            try:
+                with (
+                    patch("providers._call_single", side_effect=fake_single),
+                    patch("providers.ATTEMPT_TIMEOUT_SECONDS", 0.1),
+                    patch("providers.RETRY_ATTEMPT_TIMEOUT_SECONDS", 0.1),
+                ):
+                    res = await generate_with_failover("gemini:gemini-2.5-flash", "sys", "hi")
+                    self.assertEqual(res["executed_provider"], "groq")
+                    self.assertIn("high demand", res["fallback_reason"])
+                    _COOLDOWN_UNTIL["gemini:gemini-2.5-flash"] = time.time() + 60
+                    _COOLDOWN_UNTIL["groq:openai/gpt-oss-120b"] = time.time() + 60
+                    state["gemini_back"] = True
+                    res2 = await generate_with_failover("gemini:gemini-2.5-flash", "sys", "hi")
+                    self.assertEqual(res2["executed_provider"], "gemini")
+                    self.assertNotIn("gemini:gemini-2.5-flash", _COOLDOWN_UNTIL)
+                    self.assertTrue(any(c.startswith("openrouter:") for c in calls))
+            finally:
+                _COOLDOWN_UNTIL.clear()
+
+        asyncio.run(_run())
+
     def test_duckdb_explain_and_guardrail(self) -> None:
         eng = MultiDBEngine()
         db_path = BASE.parent / "data" / "retail_s1.duckdb"
@@ -464,6 +533,42 @@ class StagingPrivacyModesAndAutoTests(unittest.TestCase):
 
         v2_app.sessions.clear("test_reconcile")
 
+    def test_pack_only_turn_reports_fallback(self):
+        import json as _json
+        from unittest.mock import patch
+        import app as v2_app
+        from db_engine import MultiDBEngine
+
+        async def fake_failover(primary_spec, system, user, **kwargs):
+            return {
+                "text": _json.dumps({
+                    "mode": "HYBRID",
+                    "chat_response": "Fallback answer.",
+                    "sql": "SELECT TOP (5) BranchName FROM BI_DSR_Analytics",
+                }),
+                "executed_provider": "groq",
+                "executed_model": "openai/gpt-oss-120b",
+                "executed_spec": "groq:openai/gpt-oss-120b",
+                "used_fallback": True,
+                "fallback_reason": "gemini:gemini-2.5-flash: timeout after 20s",
+                "latency_ms": 5.0,
+            }
+
+        session = "test_pack_only_fallback"
+        v2_app.sessions.clear(session)
+        with (
+            patch.dict(os.environ, {"CONSOLE_SCHEMA_ONLY": "1"}),
+            patch.object(v2_app, "db_engine", MultiDBEngine()),
+            patch.object(v2_app, "generate_with_failover", side_effect=fake_failover),
+        ):
+            res = LiveDBAndCriticTests()._collect_sse_result(
+                v2_app.chat(v2_app.ChatRequest(question="top 5 branches", session_id=session))
+            )
+        v2_app.sessions.clear(session)
+        self.assertTrue(res["used_fallback"])
+        self.assertIn("timeout", res["fallback_reason"])
+        self.assertEqual(res["executed_spec"], "groq:openai/gpt-oss-120b")
+
     def test_execution_modes_chat_only_and_sql_only(self):
         from unittest.mock import patch
         import app as v2_app
@@ -507,7 +612,7 @@ class StagingPrivacyModesAndAutoTests(unittest.TestCase):
             called_specs.append(spec)
             return '{"mode":"CHAT_ONLY","chat_response":"ok","sql":""}', ""
 
-        huge_prompt = "x" * 30000  # ~7532 est tokens -> exceeds groq (5500) and ollama (7500), fits gemini (120000)
+        huge_prompt = "x" * 140000  # ~35033 est tokens -> exceeds groq (32000) and ollama (7500), fits gemini (120000)
         with patch("providers._call_single", side_effect=fake_single):
             res = asyncio.run(generate_with_failover("groq:openai/gpt-oss-120b", "sys", huge_prompt))
             self.assertEqual(res["executed_provider"], "gemini")

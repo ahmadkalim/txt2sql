@@ -201,6 +201,18 @@ class ApiV1AnswerTests(unittest.TestCase):
         self.assertIsNone(out["sql"])
         self.assertTrue(out["chat_assistant"])
 
+    def test_fallback_fields_are_reported(self):
+        reply = _llm(
+            '{"mode": "HYBRID", "chat_response": "ok.", '
+            '"sql": "SELECT TOP (1) BranchName FROM BI_DSR_Analytics"}'
+        )
+        reply["used_fallback"] = True
+        reply["fallback_reason"] = "gemini:gemini-2.5-flash: timeout after 20s"
+        with patch.object(v2, "generate_with_failover", AsyncMock(return_value=reply)):
+            out = _ask("one branch")
+        self.assertTrue(out["used_fallback"])
+        self.assertIn("timeout", out["fallback_reason"])
+
     def test_greeting_answers_in_chat(self):
         reply = _llm('{"mode": "CHAT_ONLY", "chat_response": "Hello. Ask me for SQL.", "sql": ""}')
         with patch.object(v2, "generate_with_failover", AsyncMock(return_value=reply)):

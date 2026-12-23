@@ -47,7 +47,7 @@ CATALOG_MODELS: list[dict[str, Any]] = [
 
 PROVIDER_TOKEN_CAPS: dict[str, int] = {
     "gemini": 120000,
-    "groq": 5500,
+    "groq": 32000,
     "openrouter": 14000,
     "ollama": 7500,
 }
@@ -114,6 +114,35 @@ def _assert_zero_data_egress(
 
 _COOLDOWN_UNTIL: dict[str, float] = {}
 COOLDOWN_SECONDS = 25.0
+
+# Timeouts (seconds). Env overrides let an operator tune them without code edits.
+def _env_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, "")
+    if not raw.strip():
+        return default
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        return default
+
+
+ATTEMPT_TIMEOUT_SECONDS = _env_seconds("LLM_ATTEMPT_TIMEOUT", 20.0)
+LOCAL_ATTEMPT_TIMEOUT_SECONDS = _env_seconds("LLM_LOCAL_ATTEMPT_TIMEOUT", 30.0)
+RETRY_ATTEMPT_TIMEOUT_SECONDS = _env_seconds("LLM_RETRY_TIMEOUT", 10.0)
+TOTAL_TIMEOUT_SECONDS = _env_seconds("LLM_TOTAL_TIMEOUT", 60.0)
+MIN_ATTEMPT_SECONDS = 5.0
+
+_COOLDOWN_MARKERS = (
+    "429", "404", "413", "empty response", "timeout", "timed out",
+    "high demand", "overloaded", "service unavailable", "rate limit",
+    " 502", " 503", " 504",
+)
+
+
+def _should_cooldown(error_text: str) -> bool:
+    """True for failures that make an immediate retry of the same model wasteful."""
+    low = (error_text or "").lower()
+    return any(marker in low for marker in _COOLDOWN_MARKERS)
 
 
 def get_cooldowns_snapshot() -> dict[str, float]:
@@ -364,7 +393,8 @@ async def _call_single(
                 content = thinking
             return content, thinking
         except Exception as exc:
-            raise RuntimeError(f"Ollama Offline/Error ({model}): {exc}") from exc
+            detail = str(exc).strip() or type(exc).__name__
+            raise RuntimeError(f"Ollama Offline/Error ({model}): {detail}") from exc
 
 
 def select_auto_chain(task_hint: dict[str, Any] | None, settings: dict[str, Any]) -> list[str]:
@@ -418,35 +448,65 @@ async def generate_with_failover(
     task_hint: dict[str, Any] | None = None,
     purpose: str = "chat",
     _retry_after_clear: bool = False,
+    total_timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Call primary_spec first (respecting cooldowns and pre-flight token caps); fail over cleanly."""
+    """Call primary_spec first (respecting cooldowns and pre-flight token caps); fail over cleanly.
+
+    Every attempt has a wall-clock limit and the chain has a total time limit. When the last
+    cloud line (OpenRouter) times out, higher-priority cloud models get one availability
+    recheck before a short OpenRouter retry, so one slow provider cannot hold the queue.
+    """
     settings = load_settings()
     chain = build_failover_chain(primary_spec, settings, task_hint=task_hint)
     failures: list[str] = []
-    now_ts = time.time()
     tried_any = False
     est_tokens = estimate_tokens(f"{system}\n{user}")
 
-    for idx, spec in enumerate(chain):
-        with _COOLDOWN_LOCK:
-            until = _COOLDOWN_UNTIL.get(spec, 0.0)
-        if until > now_ts:
-            rem = round(until - now_ts, 1)
-            failures.append(f"{spec}: cooldown ({rem}s remaining)")
-            continue
+    budget = TOTAL_TIMEOUT_SECONDS if total_timeout is None else max(1.0, float(total_timeout))
+    deadline = time.monotonic() + budget
+    # (spec, forced): forced entries bypass cooldown once for a recheck or retry.
+    queue: list[tuple[str, bool]] = [(spec, False) for spec in chain]
+    reprobed_openrouter = False
+    idx = 0
+
+    while idx < len(queue):
+        spec, forced = queue[idx]
+        idx += 1
+        remaining = deadline - time.monotonic()
+        if remaining < MIN_ATTEMPT_SECONDS:
+            failures.append(f"{spec}: skipped (total timeout {budget:.0f}s reached)")
+            break
+        if not forced:
+            now_ts = time.time()
+            with _COOLDOWN_LOCK:
+                until = _COOLDOWN_UNTIL.get(spec, 0.0)
+            if until > now_ts:
+                rem = round(until - now_ts, 1)
+                failures.append(f"{spec}: cooldown ({rem}s remaining)")
+                continue
         prov, model = parse_spec(spec)
         cap = PROVIDER_TOKEN_CAPS.get(prov, 16000)
         if est_tokens > cap:
             failures.append(f"{spec}: skipped pre-flight (est {est_tokens} > {cap} token cap)")
             continue
+        per_attempt = LOCAL_ATTEMPT_TIMEOUT_SECONDS if prov == "ollama" else ATTEMPT_TIMEOUT_SECONDS
+        if forced:
+            per_attempt = min(per_attempt, RETRY_ATTEMPT_TIMEOUT_SECONDS)
+        attempt_timeout = min(per_attempt, remaining)
         tried_any = True
         t0 = time.perf_counter()
+        timed_out = False
         try:
-            text, reasoning = await _call_single(
-                spec, system, user, temperature=temperature, max_tokens=max_tokens, purpose=purpose,
+            text, reasoning = await asyncio.wait_for(
+                _call_single(
+                    spec, system, user, temperature=temperature, max_tokens=max_tokens, purpose=purpose,
+                ),
+                timeout=attempt_timeout,
             )
             if not text or not text.strip():
                 raise RuntimeError(f"Empty response from {spec}")
+            with _COOLDOWN_LOCK:
+                _COOLDOWN_UNTIL.pop(spec, None)
             log_llm_exchange(
                 provider=prov, model=model, system=system, user=user,
                 response=text, reasoning=reasoning, cloud=prov in CLOUD_PROVIDERS,
@@ -458,7 +518,7 @@ async def generate_with_failover(
                 "executed_provider": prov,
                 "executed_model": model,
                 "executed_spec": spec,
-                "used_fallback": (primary_spec != "auto" and idx > 0) or bool(failures),
+                "used_fallback": (primary_spec != "auto" and idx > 1) or bool(failures),
                 "fallback_reason": " -> ".join(failures) if failures else None,
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
@@ -470,25 +530,45 @@ async def generate_with_failover(
             )
             raise
         except Exception as exc:
-            err_s = str(exc)
+            is_timeout = isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException))
+            if is_timeout:
+                err_s = f"timeout after {attempt_timeout:.0f}s"
+                timed_out = True
+            else:
+                err_s = str(exc).strip() or type(exc).__name__
             log_llm_exchange(
                 provider=prov, model=model, system=system, user=user,
                 cloud=prov in CLOUD_PROVIDERS, ok=False, error=err_s,
                 latency_ms=round((time.perf_counter() - t0) * 1000, 1), purpose=purpose,
             )
-            if any(code in err_s for code in ("429", "404", "413", "Empty response")):
+            if _should_cooldown(err_s):
                 with _COOLDOWN_LOCK:
                     _COOLDOWN_UNTIL[spec] = time.time() + COOLDOWN_SECONDS
             failures.append(f"{spec}: {err_s}")
+            # Last cloud line was slow: recheck higher-priority cloud models (skipped or
+            # failed earlier) once, then give OpenRouter one short retry.
+            if prov == "openrouter" and timed_out and not reprobed_openrouter:
+                reprobed_openrouter = True
+                higher = [
+                    s for s in chain[: chain.index(spec)]
+                    if parse_spec(s)[0] in CLOUD_PROVIDERS
+                ]
+                insert_at = idx
+                for hs in higher:
+                    queue.insert(insert_at, (hs, True))
+                    insert_at += 1
+                queue.insert(insert_at, (spec, True))
 
     if not tried_any and not _retry_after_clear:
         with _COOLDOWN_LOCK:
             had_cd = bool(_COOLDOWN_UNTIL)
             _COOLDOWN_UNTIL.clear()
         if had_cd:
+            left = max(MIN_ATTEMPT_SECONDS, deadline - time.monotonic())
             return await generate_with_failover(
                 primary_spec, system, user, temperature=temperature, max_tokens=max_tokens,
                 task_hint=task_hint, purpose=purpose, _retry_after_clear=True,
+                total_timeout=left,
             )
     raise RuntimeError("All providers in failover chain failed: " + " | ".join(failures))
 

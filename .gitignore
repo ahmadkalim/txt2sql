@@ -24,6 +24,10 @@ data/
 *.db-wal
 *.db-shm
 *.sqlite
+*.sqlite3
+*.bak
+*.mdf
+*.ldf
 uploads/
 
 # Logs & runtime state
